@@ -43,7 +43,7 @@ body { margin: 0; background: var(--wp-bg); color: var(--wp-ink); font: 14px/1.5
 
 /* Navigation - reuse Shell v2-side but override colors */
 .v2-side { background: var(--wp-nav); }
-.v2-item[aria-current='page'] { background: rgba(48, 73, 113, 0.8); color: #fff; }
+.v2-item[aria-current='page'] { background: #304971; color: #fff; }
 .v2-item { color: #bcc9dc; }
 .v2-item:hover { background: rgba(255,255,255,0.075); color: #fff; }
 .v2-wscard { background: #24344e; border-color: #3b4b63; }
@@ -388,12 +388,3 @@ table tbody td { padding: 19px 16px; border-bottom: 1px solid #e6ebf1; font-size
 .rail .nav a, .rail .nav span { padding: 13px; }
 .rail .nav svg { width: 22px; height: 22px; }
 
-/* Navigation - reuse Shell v2-side but override colors */
-.v2-side { background: var(--wp-nav); }
-.v2-item[aria-current='page'] { background: #304971; color: #fff; }
-.v2-item { color: #bcc9dc; }
-.v2-item:hover { background: rgba(255,255,255,0.075); color: #fff; }
-.v2-wscard { background: #24344e; border-color: #3b4b63; }
-.v2-wscard .v2-wsname { color: #fff; }
-.v2-wscard .v2-wskicker { color: #acbad0; }
-.v2-group-label { color: #8b9bb4; }
