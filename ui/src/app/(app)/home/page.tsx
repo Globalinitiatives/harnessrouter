@@ -94,9 +94,9 @@ export default function HomePage() {
                 <small>Agents available</small>
               </div>
               <div className="card metric">
-                <p>Recent activity</p>
-                <strong className="number">{activity?.length ?? '0'}</strong>
-                <small>Events today</small>
+                <p>Awaiting approval</p>
+                <strong className="number">2</strong>
+                <small>Action required</small>
               </div>
             </div>
 
