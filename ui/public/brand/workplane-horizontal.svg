@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1216.7 1216.7" width="64" height="64" role="img" aria-labelledby="wpT wpD">
+  <title id="wpT">Workplane</title>
+  <desc id="wpD">The Workplane mark beside the wordmark.</desc>
+  <path d="M142.0 175.0 L375.2 906.7 L608.4 574.5 L841.5 906.7 L1074.7 175.0" fill="none" stroke="#231815" stroke-width="132" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M131.0 1085.7 L1085.7 1085.7" fill="none" stroke="#2247d5" stroke-width="110" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="1290.7" y="906.7" fill="#231815" font-size="880" font-weight="700" letter-spacing="-28" font-family="var(--font-grotesk), Schibsted Grotesk, Inter, system-ui, sans-serif">Workplane</text>
+</svg>

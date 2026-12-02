@@ -71,7 +71,13 @@ export function mintSession(): Promise<string> {
 export async function sessionValid(token: string | undefined): Promise<boolean> {
   if (!token) return false;
   const parts = token.split('.');
-  if (parts.length !== 3 || parts[0] !== VERSION) return false;
+  // WORKPLANE (Phase 6): a per-account session carries a `who` claim appended AFTER the
+  // signed span, so it has more than three fields. Only the FIRST three are covered by the
+  // HMAC, so exactly those are required and exactly those are verified below; the rest is
+  // the claim, whose own signature is checked separately by verifyWho(). Rejecting a token
+  // for having extra fields would reject every Workplane sign-in, because the field count is
+  // not itself authenticated.
+  if (parts.length < 3 || parts[0] !== VERSION) return false;
   const [, expiresRaw, sig] = parts;
   const expires = Number(expiresRaw);
   if (!Number.isFinite(expires) || Date.now() > expires) return false;

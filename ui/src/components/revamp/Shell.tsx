@@ -7,9 +7,13 @@
 import 'iconify-icon';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuickstart, quickstartDone } from '@/lib/quickstart';
-import { BookCallDialog } from '@/components/BookCallDialog';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+// WORKPLANE (Phase 3): who is signed in, for user-aware navigation (Contract 29).
+// Client-safe: workplane-users.ts carries no key material and no node imports.
+// `initials` is deliberately NOT imported: this file already has a local const of that
+// name for the account badge, and importing another would shadow it silently.
+import { fetchWorkplaneUser, isAdmin, workplaneUserSync, type WorkplaneUser } from '@/lib/workplane-users';
 import { getSession, logout } from '@/lib/auth';
 import { SELF_HOSTED, SELF_HOSTED_NAV } from '@/lib/edition';
 import { useWorkspace } from '@/lib/workspace';
@@ -43,19 +47,41 @@ function highlight(text: string, q: string): React.ReactNode {
 // TRANSITIONAL deviation from the design — the v2 model folds tasks into each harness, but per
 // the owner's direction the current chat workbench is embedded untouched until he guides that
 // migration, and it must stay reachable. Unbuilt pages (Benchmark) are not listed at all.
-type NavItem = { href?: string; icon?: string; img?: string; label: string; soon?: boolean };
+// WORKPLANE (Phase 3): adminOnly marks an entry only an administrator may use. The gateway
+// enforces that; this is the nav declining to offer what the server will refuse (57).
+type NavItem = { href?: string; icon?: string; img?: string; label: string; soon?: boolean; adminOnly?: boolean };
 /** Where the community is. Shown as a row of marks in the expanded sidebar; as menu entries on the rail.
  *  A fifth mark, the calendar, books a call with us in a dialog (the homepage's). */
-const SOCIALS = [
-  { label: 'Discord', href: 'https://discord.gg/nPcbwqVPb2', icon: 'tabler:brand-discord' },
-  { label: 'GitHub', href: 'https://github.com/HarnessRouter', icon: 'tabler:brand-github' },
-  { label: 'LinkedIn', href: 'https://linkedin.com/company/harnessrouter/', icon: 'tabler:brand-linkedin' },
-  { label: 'X', href: 'https://x.com/HARNESSROUTER', icon: 'tabler:brand-x' },
-];
+// WORKPLANE (Phase 5, audit row 1): removed — these four are Workplane's community, not
+// Workplane's, and were rendering in the sidebar of a customer's instance.
+//   Discord  https://discord.gg/nPcbwqVPb2
+//   GitHub   https://github.com/HarnessRouter
+//   LinkedIn https://linkedin.com/company/harnessrouter/
+//   X        https://x.com/HARNESSROUTER
+// Kept as a comment so a reviewer sees what went and why. A real Workplane community link goes here.
 
-const NAV_GROUPS: { label: string | null; items: NavItem[] }[] = [
+function navGroups(workplaneUser: WorkplaneUser | null): { label: string | null; items: NavItem[] }[] {
+  // WORKPLANE (Phase 3): a function rather than a module constant, because the list now
+  // depends on WHO is signed in, which a constant evaluated at import cannot know.
+  //
+  // The existing nav shape is preserved exactly; only the admin-only entry and the filter are
+  // new. Rewritten as ONE pair rather than four because several of those anchors overlap:
+  // as separate rules a later anchor stops matching once an earlier rule has rewritten the text
+  // it sits in, and the failure is a NOT_APPLIED that no single grep can explain.
+  const groups: { label: string | null; items: NavItem[] }[] = [
   { label: null, items: [
-    { href: '/overview', icon: 'tabler:chart-histogram', label: 'Dashboard' },
+    // WORKPLANE: Home first, and /dashboard kept. Home is the personal command center (12:
+    // "what can this user work on right now?"); Dashboard stays because it remains the org-level
+    // view and removing an upstream route is Phase 5's call, not a side effect of Phase 4.
+    { href: '/home', icon: 'tabler:home', label: 'Home' },
+    { href: '/projects', icon: 'tabler:folder', label: 'Projects' },
+    { href: '/activity', icon: 'tabler:activity', label: 'Activity' },
+    { href: '/overview', icon: 'tabler:chart-histogram', label: 'Overview' },
+    // WORKPLANE: Phase 5, audit row 6 (ADAPT). Renamed from "Dashboard" because /dashboard
+    // also existed and is merged into Home (row 7) — two nav items reading "Dashboard" for two
+    // different pages is the ambiguity. The page keeps its window footnote: these numbers
+    // aggregate over a bounded trace window and upstream says they are approximate.
+    //
     { href: '/quickstart', icon: 'tabler:bolt', label: 'Quickstart' },
   ] },
   { label: 'Build', items: [
@@ -76,27 +102,43 @@ const NAV_GROUPS: { label: string | null; items: NavItem[] }[] = [
     // provider keys. Under Access beside API Keys, as the hosted console has it.
     { href: '/integrations', icon: 'tabler:password-user', label: 'Bring Your Own Key' },
   ] },
-]
+  { label: 'Admin', items: [
+    // WORKPLANE (Phase 3): admin/user separation (Contract 29). Administrators only.
+    { href: '/admin/users', icon: 'tabler:users', label: 'Users', adminOnly: true },
+    // WORKPLANE (Phase 8): permissions is administration too, so it sits under the same
+    // adminOnly gate. adminOnly asks the ROLE question; the gateway asks the CAPABILITY
+    // question on every request, and this page renders nothing for a caller it refuses.
+    // Phase 9 step 8g: the entry now points at /admin/groups, because the permissions surface
+    // SPLIT into a group directory and a per-group detail page. /admin/permissions survives as
+    // a redirect for old links, so the nav must not keep advertising a URL that immediately
+    // redirects — one click that bounces is one more click than it needs to be. The label
+    // follows the surface it names: the directory is a list of GROUPS, so "Permission groups".
+    { href: '/admin/groups', icon: 'tabler:shield-lock', label: 'Permission groups', adminOnly: true },
+  ] },
+];
   // Self-hosted keeps only the entries the box can actually serve (see lib/edition.ts), and a
   // group with nothing left in it disappears rather than showing a bare heading.
-  .map((g) => ({ ...g, items: g.items.filter((n) => !SELF_HOSTED || (n.href && SELF_HOSTED_NAV.includes(n.href))) }))
-  .filter((g) => g.items.length > 0);
-
-/** The open-source repository's star count, from the console's own route (which reads GitHub once
- *  per ten minutes for every open console). Null until it is known, and when GitHub does not answer:
- *  the pill shows no number then, never a guessed one. 6400 reads as "6.4k". */
-function useGithubStars(): string | null {
-  const [stars, setStars] = useState<number | null>(null);
-  useEffect(() => {
-    let alive = true;
-    fetch('/api/github-stars', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (alive && d && Number.isFinite(d.stars)) setStars(d.stars); })
-      .catch(() => {});
-    return () => { alive = false; };
-  }, []);
-  if (stars === null) return null;
-  return stars >= 1000 ? `${(stars / 1000).toFixed(stars >= 10000 ? 0 : 1)}k` : String(stars);
+  //
+  // WORKPLANE (Phase 3): an adminOnly entry disappears for everyone else. `workplaneUser` is null
+  // until /api/selfhost/users answers, and until then NOTHING is hidden: hiding on an unanswered
+  // question and revealing later makes the nav flicker, and hiding permanently on a slow response
+  // is a worse bug than one extra link. So this fails OPEN — which is safe only because the
+  // gateway, not this list, is what refuses (57).
+  return groups
+    .map((g) => ({
+      ...g,
+      items: g.items.filter((n) => (
+        (!SELF_HOSTED || (n.href && SELF_HOSTED_NAV.includes(n.href)))
+        && (!n.adminOnly || isAdmin(workplaneUser))
+      )),
+    }))
+    .filter((g) => g.items.length > 0);
 }
+
+// WORKPLANE (Phase 5, audit row 1): useGithubStars is removed with the star pill. It was a
+// per-console fetch of Workplane's repository star count for a number nothing renders any more,
+// and the sidebar is on the critical path of every page load. /api/github-stars is left in place —
+// it is upstream's route and harmless while unused.
 
 export function Shell({ children, credits }: { children: React.ReactNode; credits?: number | null }) {
   const pathname = usePathname() || '';
@@ -109,7 +151,6 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
   const [wsBusy, setWsBusy] = useState(false);
   const [wsErr, setWsErr] = useState('');
   const [acctMenu, setAcctMenu] = useState(false);
-  const [bookCall, setBookCall] = useState(false);          // the Book a call dialog
   // Not a build-time constant: the image is built once and credentials are set when it runs.
   const [selfHostUser, setSelfHostUser] = useState('');
   useEffect(() => {
@@ -118,6 +159,15 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => { if (d?.user) setSelfHostUser(String(d.user)); })
       .catch(() => { /* the menu just says "this instance" */ });
+  }, []);
+  // WORKPLANE (Phase 3): the Workplane user behind that credential, for the user-aware nav.
+  // null is "no Workplane user here" and stays null until the fetch answers, which is why the
+  // nav filter above fails OPEN rather than hiding admin entries on an unanswered question.
+  const [workplaneUser, setWorkplaneUser] = useState<WorkplaneUser | null>(workplaneUserSync());
+  useEffect(() => {
+    let alive = true;
+    fetchWorkplaneUser().then((u) => { if (alive) setWorkplaneUser(u); });
+    return () => { alive = false; };
   }, []);
   const [mobileNav, setMobileNav] = useState(false);
   // Quickstart progress rides on its sidebar entry until all four steps are done.
@@ -175,7 +225,6 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
     return () => mq.removeEventListener('change', sync);
   }, []);
   const railed = (collapseHere ? railHere : navW < 150) && !mobile;
-  const stars = useGithubStars();
   const width = railed ? 64 : navW < 150 ? 268 : navW;
   // The width variable must live on the ROOT, not on the aside: .v2-main is a sibling, and a
   // custom property set inline on the aside never cascades to it — so the content margin stayed
@@ -361,8 +410,8 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
       {/* mobile top bar (<=768): brand + hamburger; the sidebar becomes an overlay drawer */}
       <div className="v2-mobilebar">
         {/* eslint-disable-next-line @next/next/no-img-element -- small static brand asset */}
-        <img src="/brand/hr-mark-duo-light.svg" alt="" />
-        <strong>HarnessRouter Console</strong>
+        <img src="/brand/workplane-mark.svg" alt="" />
+        <strong>Workplane Console</strong>
         <button type="button" aria-label="Open navigation" aria-expanded={mobileNav}
           onClick={() => setMobileNav((v) => !v)}><iconify-icon icon="tabler:menu-2"></iconify-icon></button>
       </div>
@@ -377,9 +426,9 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
               eslint-disable-next-line @next/next/no-img-element -- small static brand asset */}
           <span className="v2-brand">
             {/* eslint-disable-next-line @next/next/no-img-element -- small static brand asset */}
-            <img className="v2-brand-full" src="/brand/hr-horizontal-duo-light.png" alt="HarnessRouter" />
+            <img className="v2-brand-full" src="/brand/workplane-horizontal.svg" alt="Workplane" />
             {/* eslint-disable-next-line @next/next/no-img-element -- small static brand asset */}
-            <img className="v2-brand-icon" src="/brand/hr-mark-duo-light.svg" alt="HarnessRouter" />
+            <img className="v2-brand-icon" src="/brand/workplane-mark.svg" alt="Workplane" />
           </span>
           <span className="v2-title-actions">
             {/* The explicit collapse/expand toggle from the design's title row. Search moved out
@@ -437,7 +486,7 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
         </div>
 
         <nav className="v2-nav">
-          {NAV_GROUPS.map((g, gi) => (
+          {navGroups(workplaneUser).map((g, gi) => (
             <div key={gi} className="v2-group">
               {g.label ? <p className="v2-group-label">{g.label}</p> : null}
               {g.items.map((n) => n.soon ? (
@@ -473,28 +522,15 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
         </nav>
 
         <div className="v2-foot" ref={acctRef}>
-          {/* The four places we live, as a row of marks when the sidebar has the width for it; on
-              the icon rail the same four move into the account menu instead. */}
-          {/* The open-source repository with its live star count, just above the marks, as the
-              hosted console has it (Richard, 2026-09-29); the icon rail has no room for a row. */}
-          {!railed && (
-            <a className="v2-starpill" href="https://github.com/HarnessRouter/harnessrouter" target="_blank" rel="noreferrer" aria-label="Star us on GitHub">
-              <iconify-icon icon="tabler:brand-github"></iconify-icon><span>Star us on GitHub</span>
-              {stars && <span className="v2-star" aria-label={`${stars} stars`}><iconify-icon icon="tabler:star"></iconify-icon>{stars}</span>}
-            </a>
-          )}
-          {!railed && (
-            <div className="v2-socials" aria-label="Community links">
-              {SOCIALS.map((x) => (
-                <a key={x.label} className="v2-social" href={x.href} target="_blank" rel="noreferrer" title={x.label} aria-label={x.label}>
-                  <iconify-icon icon={x.icon}></iconify-icon>
-                </a>
-              ))}
-              <button type="button" className="v2-social" title="Book a call" aria-label="Book a call" onClick={() => setBookCall(true)}>
-                <iconify-icon icon="tabler:calendar"></iconify-icon>
-              </button>
-            </div>
-          )}
+          {/* WORKPLANE (Phase 5, audit row 1 — ADAPT): the GitHub star pill, the four socials and
+              the "Book a call" button are gone. Each is a link to Workplane's own community or
+              sales calendar, sitting in the sidebar of someone else's product — on a Workplane
+              instance they pointed a customer's operator at a vendor's Discord, X account and
+              booking page. The audit asked for "a neutral footer", which means one with nothing in
+              it: there is no Workplane community to promote yet, and a rebranded upstream link
+              would be a worse lie than no link.
+
+              Removing them also takes a /api/github-stars fetch off the sidebar's critical path. */}
           <button className="v2-account" type="button" aria-expanded={acctMenu}
             onClick={() => setAcctMenu((v) => !v)} title={railed ? acctLabel : undefined}>
             <span className="v2-avatar">
@@ -509,29 +545,35 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
           {acctMenu && (
             <div className="account-menu" style={{ position: 'absolute', bottom: '100%', left: 12, right: 12, top: 'auto', marginBottom: 6 }}>
               {SELF_HOSTED ? (
-                <div className="account-meta ph-no-capture"><strong>Signed in</strong><span>{selfHostUser || 'this instance'}</span></div>
+                <div className="account-meta ph-no-capture">
+                  <strong>Signed in</strong>
+                  <span>
+                    {workplaneUser ? workplaneUser.displayName : (selfHostUser || 'this instance')}
+                    {/* WORKPLANE (Phase 3): the role is stated, not inferred from which nav
+                        entries are visible — a person should not have to know the rules to know
+                        whether they can administer the instance. */}
+                    {workplaneUser ? ` · ${workplaneUser.role}` : ''}
+                  </span>
+                </div>
               ) : (
                 <div className="account-meta ph-no-capture"><strong>{s?.member?.name || 'Account'}</strong><span>{s?.member?.email || ''}</span></div>
               )}
               {SELF_HOSTED ? (
-                <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); router.push('/profile'); }}><iconify-icon icon="tabler:user-cog"></iconify-icon>Profile</button>
+                <>
+                <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); router.push('/myaccount/overview'); }}><iconify-icon icon="tabler:user-cog"></iconify-icon>My account</button>
+                <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); router.push('/myaccount/security'); }}><iconify-icon icon="tabler:lock"></iconify-icon>Security</button>
+                </>
               ) : (<>
                 <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); router.push('/billing'); }}><iconify-icon icon="tabler:credit-card"></iconify-icon>Billing &amp; plan</button>
                 <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); router.push('/account'); }}><iconify-icon icon="tabler:settings"></iconify-icon>Account settings</button>
               </>)}
-              <a className="menu-item" href="https://harnessrouter.ai/docs" target="_blank" rel="noreferrer"><iconify-icon icon="tabler:book-2"></iconify-icon>Docs</a>
-              {railed && (
-                <a className="menu-item menu-item-star" href="https://github.com/HarnessRouter/harnessrouter" target="_blank" rel="noreferrer">
-                  <iconify-icon icon="tabler:brand-github"></iconify-icon>Star us on GitHub
-                  {stars && <span className="v2-star" aria-label={`${stars} stars`}><iconify-icon icon="tabler:star"></iconify-icon>{stars}</span>}
-                </a>
-              )}
-              {railed && SOCIALS.map((x) => (
-                <a key={x.label} className="menu-item" href={x.href} target="_blank" rel="noreferrer"><iconify-icon icon={x.icon}></iconify-icon>{x.label}</a>
-              ))}
-              {railed && (
-                <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); setBookCall(true); }}><iconify-icon icon="tabler:calendar"></iconify-icon>Book a call</button>
-              )}
+              {/* WORKPLANE (Phase 5, row 1): this pointed at Workplane's hosted marketing docs.
+                  Now this instance's own /docs — the page whose examples are built from
+                  window.location.origin. A client route change, not a new tab: it is our own page. */}
+              <button className="menu-item" type="button" onClick={() => { setAcctMenu(false); router.push('/docs'); }}><iconify-icon icon="tabler:book-2"></iconify-icon>Docs</button>
+              {/* WORKPLANE (Phase 5, row 1): the railed star item, the social row and "Book a call"
+                  are removed for the same reason as the sidebar footer above. On an icon rail this
+                  was the only place they appeared, so the account menu is now just the account. */}
               {SELF_HOSTED ? (
                 <button className="menu-item" type="button" onClick={async () => {
                   setAcctMenu(false);
@@ -545,7 +587,6 @@ export function Shell({ children, credits }: { children: React.ReactNode; credit
             </div>
           )}
         </div>
-        <BookCallDialog open={bookCall} onClose={() => setBookCall(false)} />
       </aside>
 
       {/* Cmd+K search: the v2 chrome has no header, so search lives in a palette overlay. All

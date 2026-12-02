@@ -22,4 +22,20 @@ os.environ.update({
     "HR_POOL_AUTH": "none",
     "HR_IDENTITY_MODE": "off",
     "HR_MEDIA_SWEEP_S": "3600",
+    # Explicit OFF, not merely unset. The Workplane multi-user layer is ON in the deployed
+    # Console (phase6_gateway.sh exports HR_WORKPLANE_USERS=1), and pytest does not scrub the
+    # environment -- os.environ.update below only overrides the keys it names. So a developer or
+    # CI job exporting the instance variables inherits them here.
+    #
+    # That inheritance is not cosmetic. tests/test_workspaces.py is an UPSTREAM suite exercising the
+    # workspace registry with no Workplane identity headers, and `wp-workspace-gate` correctly
+    # requires a signed-in person to create a workspace -- an unowned one would be shared with the
+    # whole org on its first read. With the flag inherited as 1, four of those tests returned 401
+    # and the suite read as "4 failed, 1002 passed", which briefly sent the investigation after a
+    # key-administration regression that was actually an environment leak in the opposite
+    # direction.
+    #
+    # Pinning it states the contract: these tests describe the COMPAT path, and Workplane behaviour
+    # is covered by tests/test_workplane_*.py, which set the flag themselves.
+    "HR_WORKPLANE_USERS": "0",
 })

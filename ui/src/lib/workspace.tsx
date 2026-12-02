@@ -1,6 +1,6 @@
 'use client';
 // Workspace context, Workspaces ARE AgentStudio Spaces (product decision 2026-07-18):
-// org root -> 'HarnessRouter' container Space -> one child Space per workspace, with a
+// org root -> 'Workplane' container Space -> one child Space per workspace, with a
 // 'Default Workspace' child always present (created at subscription; the engine's
 // GET /v1/hr/workspaces ensures it idempotently, which also lazily backfills old orgs).
 //

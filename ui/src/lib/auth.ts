@@ -193,7 +193,7 @@ export type RegisterResult = { verifyRequired: true; email: string } | Session;
 export async function register(email: string, password: string, name = '', inviteCode = ''): Promise<RegisterResult> {
   const res = await fetch(`${ENGINE}/v1/auth/register`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    // product tells the engine to onboard the new account into HarnessRouter (creates the
+    // product tells the engine to onboard the new account into Workplane (creates the
     // workspace + subscription) so the user lands straight in the app, not an empty wall.
     // invite_code (from /login?invite=) is redeemed server-side against the new org.
     body: JSON.stringify({ email, password, name, product: 'harnessrouter', invite_code: inviteCode }),

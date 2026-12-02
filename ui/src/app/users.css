@@ -1,0 +1,564 @@
+/* WORKPLANE: the /admin/users page layout.
+ *
+ * WHY A NEW STYLESHEET: the current page uses generic console classes (settings-form,
+ * form-section, field-stack) in a basic vertical stack. The result is a page that works
+ * but reads as an afterthought — no visual hierarchy, no sticky context, no search,
+ * no responsive collapse. This file gives it the same workspace structure the permissions
+ * page has (§19/§20), with the same tokens and the same browser-audit discipline.
+ *
+ * EVERY visual property reuses an existing token or pattern from revamp.css and
+ * permissions.css — no new colour, no new radius scale, no new shadow. The contract
+ * (§22) asks for a restrained, precise surface belonging to Workplane, and inventing a
+ * palette here would make this page the one place in the console that does not look like
+ * the rest of it.
+ *
+ * §29 is respected by what is ABSENT: no score, no chart, no metric. The only counts on
+ * this page are the directory count the gateway already returns.
+ */
+
+/* ── the page root: join the shell's scroller ──────────────────────────────────────
+ * The app shell uses an INNER scroller (body { overflow: hidden } and
+ * main.v2-main { overflow-y: auto }), so the document itself never scrolls. Every
+ * established v2 page opts into that with a height: 100vh root plus a
+ * flex: 1; min-height: 0; overflow-y: auto body — see .us-root/.us-body, .ak-root/.ak-body,
+ * .hx-root/.hx-body, and .perm-page/.perm-page__scroll. Without this, content stacks
+ * inside a main that is only min-height: 100vh, and everything past one viewport is
+ * unreachable — a screenshot looks fine, because a screenshot cannot scroll. */
+.users-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+}
+
+@media (max-width: 768px) {
+  .users-page { height: calc(100vh - var(--v2-mobilebar-h, 47px)); }
+}
+
+.users-page__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-bottom: 88px; /* clears the sticky footer so the last row is reachable */
+}
+
+/* Children of the scroller must not shrink, or the list clips inside a working scroller.
+ * Measured: .perm-page__scroll reported scrollHeight 1212 while its lowest descendant
+ * sat at y=2991. flex: none is what makes the container report its real height. */
+.users-page__scroll > * {
+  flex: none;
+}
+
+/* ── header with sticky state ─────────────────────────────────────────────────────
+ * Borrowed from .perm-workspace__state and .perm-applybar__label: the title is the
+ * largest thing, and the change state is a separate, quieter column that does not
+ * compete with it. The dirty marker is a shape as well as a colour (§26 accessibility). */
+.users-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.users-header__title {
+  flex: 1;
+  min-width: 0;
+}
+
+.users-header__title h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.users-header__title p {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.users-header__state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.users-header__state[data-dirty="true"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.users-header__state[data-dirty="true"]::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ── two-column workspace ─────────────────────────────────────────────────────────
+ * §19 asks for 25–30% / 70–75% as a conceptual proportion and explicitly says not to
+ * implement it as pixels. minmax() gives the context column a floor and lets it shrink,
+ * and the list column takes the rest, so the proportion holds at any width. */
+.users-workspace {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  gap: 32px;
+  align-items: start;
+  padding: 24px 0;
+}
+
+/* §19: the context column must stay visible while the directory scrolls — "which
+ * user am I creating/editing?" must never require scrolling back up. align-self: start
+ * is load-bearing: without it a grid item stretches to its row's height and sticky has
+ * nothing to stick within. */
+.users-context {
+  position: sticky;
+  top: 16px;
+}
+
+.users-context__sticky {
+  display: grid;
+  gap: 20px;
+  padding-right: 4px;
+}
+
+/* Narrow screens: collapse to one column, unpin context, source order is already the
+ * narrow-screen order (create, directory). §21: no reordering with `order`, because
+ * that desynchronises visual and DOM order for keyboard/screen-reader users. */
+@media (max-width: 900px) {
+  .users-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+  .users-context {
+    position: static;
+  }
+}
+
+/* ── cards (shared with permissions: .perm-card) ──────────────────────────────────
+ * Reuse the same card visual language: surface background, line border, 8px radius. */
+.users-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 16px;
+}
+
+.users-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.users-card__head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.users-card__meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* ── form fields (reusing .field, .field-stack, .field-help from revamp.css) ──────
+ * The console's form-section is a 190px label column + 1fr field column. Here we use
+ * a stacked layout inside the card because the context column is already narrow. */
+.users-card .field-stack {
+  display: grid;
+  gap: 14px;
+}
+
+.users-card .field label {
+  display: block;
+  margin-bottom: 6px;
+  color: #57534e;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.users-card .field input,
+.users-card .field select {
+  width: 100%;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  min-height: 40px;
+  padding: 0 11px;
+}
+
+.users-card .field input:focus,
+.users-card .field select:focus {
+  outline: 2px solid var(--brand-500, var(--brand-600));
+  outline-offset: 1px;
+  border-color: var(--brand-500, var(--brand-600));
+}
+
+.users-card .field-help {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* ── the create user card ───────────────────────────────────────────────────────── */
+.users-create {
+  /* sticky within the context column so the form stays visible while the directory scrolls */
+}
+
+.users-create__actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+/* ── the directory card ─────────────────────────────────────────────────────────── */
+.users-directory {
+  /* main column: the user list */
+}
+
+.users-directory__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.users-directory__count {
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+/* Search input in the toolbar */
+.users-search {
+  flex: 1;
+  min-width: 200px;
+  max-width: 360px;
+}
+
+.users-search input {
+  width: 100%;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  min-height: 40px;
+  padding: 0 12px;
+  padding-left: 36px; /* room for search icon if needed */
+}
+
+.users-search input:focus {
+  outline: 2px solid var(--brand-500, var(--brand-600));
+  outline-offset: 1px;
+  border-color: var(--brand-500, var(--brand-600));
+}
+
+/* User list: a compact stack of cards, not a table */
+.users-list {
+  display: grid;
+  gap: 10px;
+}
+
+.users-list:empty::after {
+  content: "No users yet.";
+  display: block;
+  padding: 32px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* Each user row as a card — compact, with role inline and disable button */
+.user-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 14px;
+  align-items: center;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.user-row:hover {
+  background: var(--surface-2, var(--bg));
+  border-color: var(--line-strong);
+}
+
+.user-row__identity {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.user-row__name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-row__email {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-row__role {
+  flex: 0 0 auto;
+}
+
+/* Role select inside the row — compact, matches the row height */
+.user-row__role select {
+  min-width: 140px;
+  min-height: 36px;
+  padding: 0 32px 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%236b6560' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 16px;
+}
+
+.user-row__role select:focus {
+  outline: 2px solid var(--brand-500, var(--brand-600));
+  outline-offset: 1px;
+  border-color: var(--brand-500, var(--brand-600));
+}
+
+.user-row__role select[disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Role badges (shown when not editing, or as visual indicator) */
+.user-row__role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: capitalize;
+}
+
+/* Role colours reuse the status token pattern from revamp.css */
+.user-row__role-badge--administrator {
+  background: var(--amber-soft, #fdf9f4);
+  color: var(--amber, #8a6a3c);
+}
+
+.user-row__role-badge--manager {
+  background: var(--accent-soft, #f7f8fe);
+  color: var(--accent, #1a5cf5);
+}
+
+.user-row__role-badge--user {
+  background: var(--surface-subtle, #f5f5f4);
+  color: var(--muted);
+}
+
+.user-row__status {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.user-row__status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line);
+}
+
+.user-row__status[data-state="active"] .user-row__status-dot {
+  background: var(--green, #15803d);
+}
+
+.user-row__status[data-state="disabled"] .user-row__status-dot {
+  background: var(--ink-2, var(--muted));
+}
+
+.user-row__actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+}
+
+/* Button styling reuses .button from revamp.css */
+.users-list .button {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+
+.users-list .button.danger,
+.users-list .button[disabled].danger {
+  border-color: #f3c6c6;
+  background: #fff5f5;
+  color: #b4232d;
+}
+
+.users-list .button.danger:hover:not(:disabled) {
+  background: #fdeaea;
+}
+
+/* ── sticky footer bar ────────────────────────────────────────────────────────────
+ * Borrowed from .perm-applybar and .settings-footer-sticky: stays visible while
+ * scrolling the directory, translucent surface with blurred edge. */
+.users-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 20px;
+  padding: 12px 0;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.users-footer__spacer {
+  flex: 1;
+}
+
+/* ── notice (error/success) reuses .notice from revamp.css ──────────────────────── */
+
+/* ── reduced motion ─────────────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .user-row,
+  .users-footer {
+    transition: none;
+  }
+}
+
+/* ── the route split's new elements ────────────────────────────────────────────────────
+ *
+ * Seven classes the split introduced, each of which would otherwise render UNSTYLED with no build
+ * error and no test failing — the exact trap this stylesheet's own test guards against. They are
+ * declared here rather than inlined as style objects for the same reason the rest of the file
+ * exists: one stylesheet, existing tokens, no per-element ad-hoc values.
+ *
+ * `.users-card__title` is the heading the split introduced on the new routes. It reuses the
+ * directory card's visual weight rather than inventing a new one — the detail pages and the list
+ * must read as the same product. */
+
+.users-card__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.users-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+/* A plain vertical list of named things — groups on the detail route, capabilities beside them.
+ * `min-width: 0` on the row keeps a long capability name from widening the column rather than
+ * truncating inside it; without it the grid track is sized by its widest child and the row
+ * overflows the card. */
+.users-rows {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.users-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.users-row__link {
+  color: inherit;
+  text-decoration: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The row is the target, so the whole row is hoverable and the focus ring lands on something the
+ * size of the row rather than on the text inside it. */
+.users-row:has(.users-row__link):hover {
+  border-color: var(--brand-500, var(--brand-600));
+}
+
+.users-row__link:focus-visible {
+  outline: 2px solid var(--brand-500, var(--brand-600));
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* The empty state is an ANSWER, not a placeholder: "no groups" and "no capabilities" mean
+ * different things to an operator and each needs its own sentence, so the pages supply the text
+ * and this only gives it room. */
+.users-empty {
+  margin: 0;
+  padding: 18px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: 7px;
+}
+
+/* The role is now READ-ONLY on the list row (changing it happens on the detail route), so it is
+ * a label rather than a control. Styled to the weight a value has elsewhere in the directory. */
+.user-row__role-label {
+  font-size: 12.5px;
+  color: var(--ink);
+  white-space: nowrap;
+}

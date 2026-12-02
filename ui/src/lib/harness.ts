@@ -36,6 +36,12 @@ export interface McpServer {
 export interface CustomHarness {
   id: string;
   name: string;
+  // Who this harness belongs to, as the gateway recorded it at create time. The gateway
+  // stamps the CALLER's principal, which under Workplane is the box credential
+  // (`local@localhost`), NOT the signed-in account — see the note in listCustom's callers.
+  // Optional because older gateways omit it, and absent means "no owner recorded", which
+  // the gateway's visibility rule reads as shared rather than as nobody's.
+  member?: string;
   base: string;            // base harness id (codex / claude-code)
   baseLabel: string;
   defaultModel: string;
@@ -178,7 +184,7 @@ export const OOB: OobHarness[] = [
   { id: 'systemone', name: 'System One', version: 'v0.4.0', backend: 'systemone', status: 'ready',
     // Placeholder only: the gateway's catalog wins once fetched. Jev, a decision model, under the
     // ids its two providers serve: jev-latest on both (the default), jev-preview on TypeSafe's own
-    // API, jev-1.13 on OpenRouter; then the three open-weight models a HarnessRouter key serves
+    // API, jev-1.13 on OpenRouter; then the three open-weight models a Workplane key serves
     // (laya, openthai-systemone, system-one-phase2). The composer resolves a harness's saved default
     // against THIS list before the catalog arrives, so an id missing here is silently swapped for
     // jev-latest: a harness saved on laya ran on Jev (hr-test, 2026-09-24). There is no chat model
@@ -362,7 +368,7 @@ export function useModelCatalog(): ModelCatalog | null {
   return cat;
 }
 
-// HarnessRouter business logic is VISUAL WORKFLOWS in the engine (the HarnessRouter
+// Workplane business logic is VISUAL WORKFLOWS in the engine (the Workplane
 // Space), not a bespoke backend. Every CRUD op runs hr.harness.* against HR's own
 // VectorGraph tenant via the engine run API; the JWT carries the principal.
 const ENGINE = '/api/engine';
@@ -460,6 +466,24 @@ export async function saveCustom(c: CustomHarness): Promise<CustomHarness> {
  *  counting toward the org's agent memory at once. */
 export async function deleteSession(sid: string): Promise<void> {
   await gw<{ deleted: boolean }>('DELETE', `/v1/sessions/${encodeURIComponent(sid)}`);
+}
+
+/** Give a task a NAME of the person's choosing, instead of the excerpt of their first message.
+ *
+ *  The gateway already treats a title as permanent once set: `_card_title` returns the stored
+ *  title whenever `title_custom` is "1", so every later turn keeps the name rather than being
+ *  renamed after whatever was said next. Writing only the vertex would look like it worked and
+ *  revert on the next load, because it is the trace manifest that every LIST renders — the
+ *  gateway's own route writes both, so this calls it rather than doing half the job here.
+ *
+ *  An empty title is refused by the gateway (400 invalid_title), so a caller clearing the box
+ *  is making a mistake the UI should not offer; the caller keeps the old name instead.
+ */
+export async function renameSession(sid: string, title: string): Promise<void> {
+  const clean = (title || '').trim();
+  if (!clean) throw new Error('A title is required.');
+  await gw<{ id: string; object: string; title: string }>(
+    'PATCH', `/v1/sessions/${encodeURIComponent(sid)}`, { title: clean.slice(0, 120) });
 }
 
 export async function deleteCustom(id: string): Promise<void> {

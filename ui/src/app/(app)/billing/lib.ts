@@ -15,9 +15,9 @@ async function jpost(path: string, body: unknown) {
 }
 
 // The pricing endpoint returns the shared rate card across every product on the platform. Only the
-// metrics HarnessRouter actually charges may surface here — token rates for the chat models it runs
+// metrics Workplane actually charges may surface here — token rates for the chat models it runs
 // (never embeddings, which it doesn't serve), plus its own session-minute and storage rates. Any
-// other product's metrics (e.g. a coaching/review unit price) must never appear on a HarnessRouter
+// other product's metrics (e.g. a coaching/review unit price) must never appear on a Workplane
 // surface. Deny by default so a new product's rows can't leak in.
 export function isHrPriceMetric(metric: string): boolean {
   if (metric.startsWith('harness.') || metric.startsWith('storage.')) return true;

@@ -40,6 +40,7 @@ import { FilePreview } from '@/components/FilePreview';
 import { BrowserPane, fetchBrowser } from '@/components/BrowserPane';
 import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { AttachCard, OutputFiles } from '@/components/ChatAttachments';
+import { useIsTouch } from '@/lib/useIsTouch';
 
 type Tab = 'config' | 'traces';
 
@@ -216,12 +217,16 @@ export function ShareModal({ sid, onClose }: { sid: string; onClose: () => void 
 export interface ConvTotals { elapsed: number; credits: number; timed: number; costed: number; finished: number }
 
 export function ConfigChat({ oob, ch, harnessId, harnessName, deepSid, onClearDeepSid,
-                     onHarness, onSaved, onActiveSid, onActivity, onTotals }: {
+                   onHarness, onSaved, onActiveSid, onActivity, onTotals, canSelectModel }: {
   oob: OobHarness | null; ch: CustomHarness | null; harnessId: string; harnessName: string;
   deepSid?: string; onClearDeepSid?: () => void;
   onHarness?: (id: string) => void; onSaved: () => void;
   onActiveSid?: (sid: string | null) => void; onActivity?: () => void;
   onTotals?: (t: ConvTotals) => void;
+  /** `can_select_llm`: whether this person may choose the model a task runs on. Passed in from
+   *  the page's permission read rather than fetched here, so the composer and the rest of the
+   *  page share ONE answer from the gateway instead of two reads that can disagree. */
+  canSelectModel?: boolean;
 }) {
   const [draft, setDraft] = useState<CustomHarness | null>(ch);
   useEffect(() => setDraft(ch), [ch?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -400,6 +405,7 @@ export function ConfigChat({ oob, ch, harnessId, harnessName, deepSid, onClearDe
                       runtime: (oob ?? oobById(draft?.base || ''))?.name, defaultModel: oob ? (oobDefaultModel(oob) || '') : normModel(ch?.defaultModel) }}
             additionalHeaders={(draft?.additionalHeaders || []).filter(Boolean)}
             models={models} onModel={(m) => setModel(m)}
+            canSelectModel={canSelectModel}
             onSession={(sid) => { bornHere.current = sid; setActiveSid(sid); setRecentsKey((k) => k + 1); }}
             onTotals={onTotals}
             onRan={() => { setRecentsKey((k) => k + 1); onActivity?.(); }} />
@@ -429,12 +435,15 @@ function ModelSelect({ models, value, onChange, backend }: {
 
 // ── Recents: this user's sessions for this harness (clickable → loads its chat history) ─────────
 
-function Conversation({ harnessId, sessionId, target, models, onModel, onRan, onSession, onMissing, additionalHeaders, onTotals }: {
+function Conversation({ harnessId, sessionId, target, models, onModel, onRan, onSession, onMissing, additionalHeaders, onTotals, canSelectModel }: {
   harnessId: string; sessionId: string | null; target: ChatTarget;
   models: string[]; onModel: (m: string) => void; onRan: () => void; onSession?: (sid: string) => void;
   /** the task no longer exists (deleted): the page lets go of it instead of keeping a composer on it */
   onMissing?: (sid: string) => void;
   additionalHeaders?: string[]; onTotals?: (t: ConvTotals) => void;
+  /** `can_select_llm`: whether this person may change the model a task runs on. Distinct from
+   *  there being a model list to choose from — see the picker below. */
+  canSelectModel?: boolean;
 }) {
   // Additional Headers (app-level auth): per-harness VALUES for the declared header names, kept
   // client-side only (localStorage) and attached to every Playground call, the same pass-through
@@ -479,6 +488,43 @@ function Conversation({ harnessId, sessionId, target, models, onModel, onRan, on
   const [input, setInput] = useState('');
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);   // shared Composer auto-grows it (15-row cap)
+  // On a touch device Enter must insert a newline rather than send. The Composer is shared UI
+  // Core and sends on Enter itself, with no prop to opt out — so this attaches to the textarea
+  // it already owns in the CAPTURE phase and stops the event before Composer ever sees it.
+  //
+  // Capture, not bubble: Composer's own handler is on the same element, and a listener attached
+  // later on the same target would run after it. Stopping propagation in the capture phase is
+  // what makes this a genuine override rather than a race to attach first.
+  //
+  // The check is `key === 'Enter'` alone, with no shift/ctrl/alt guard: on mobile there is no
+  // keyboard to hold a modifier with, so Enter is the only key in play and requiring one would
+  // leave the newline unreachable. Desktop is untouched — this listener does nothing there.
+  const isTouch = useIsTouch();
+  useEffect(() => {
+    const ta = taRef.current;
+    if (!ta || !isTouch) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      e.stopPropagation();
+      // Insert the newline the key was going to produce, at the caret, in the element's own
+      // value — the composer is a controlled textarea, so this has to go through setInput for
+      // the change to survive the next render rather than being overwritten by `value`.
+      const el = e.target as HTMLTextAreaElement;
+      const at = el.selectionStart ?? el.value.length;
+      const next = el.value.slice(0, at) + '\n' + el.value.slice(el.selectionEnd ?? at);
+      setInput(next);
+      // Restore the caret AFTER React has re-rendered with the new value, or the browser puts
+      // it at the end of the old text and the newline lands in the wrong place.
+      requestAnimationFrame(() => {
+        el.selectionStart = el.selectionEnd = at + 1;
+        el.style.height = 'auto';              // let the composer's own auto-grow re-measure
+        el.style.height = `${el.scrollHeight}px`;
+      });
+    };
+    ta.addEventListener('keydown', onKey, true);
+    return () => ta.removeEventListener('keydown', onKey, true);
+  }, [isTouch, input.length]);
   // A fresh draft is for typing: the caret is already in the box when the page settles on it.
   const hero = !loading && msgs.length === 0 && !busy;
   useEffect(() => { if (hero) taRef.current?.focus(); }, [hero, harnessId]);   // a fresh draft in another harness is a fresh box too
@@ -514,6 +560,16 @@ function Conversation({ harnessId, sessionId, target, models, onModel, onRan, on
   const browserShown = pane.open && !preview;
   const browserDocked = browserShown && pane.mode === 'docked';
   const [modelOpen, setModelOpen] = useState(false);
+  // The full model list for this harness, as reported by the server catalog. Used for the picker
+  // visibility check (show when there's more than one to choose) and for the option list itself.
+  //
+  // NOTE: we do NOT filter by `modelAvailable` here for visibility — that would hide the picker
+  // entirely in environments where the backend reports all models as unavailable (missing API
+  // keys, offline providers). The picker still renders, and each option carries its own
+  // `disabled` state via `modelAvailability` in the menu — so the user can see what exists and
+  // why they can't pick it, rather than finding no control at all and assuming the feature is
+  // gone. The `onModel` click handler is already guarded by `ok` in the per-option `disabled`,
+  // so a click on an unavailable model is a no-op.
   const modelBtnRef = useRef<HTMLElement>(null);
   const [previewW, onPreviewResize] = useHResize(520, 340, 1100, true);
   const [atBottom, setAtBottom] = useState(true);
@@ -702,8 +758,24 @@ function Conversation({ harnessId, sessionId, target, models, onModel, onRan, on
         ) : (
           <button className="hr-btn primary wbx-send" type="button" onClick={() => send(input, files)} disabled={!target.backend || busy || (!input.trim() && files.length === 0)}>Send</button>
         ))}
-        tray={models.length > 0 ? (
+        tray={models.length > 1 && canSelectModel ? (
           // The route chip, as in Arena: the runtime, the model for this task, a menu to change it.
+          //
+          // TWO independent conditions, and they answer different questions:
+          //
+          //   `modelChoices.length > 1` — is there a choice at all? With one model there is
+          //   nothing to pick, so the chip would be a label wearing a chevron, and opening it
+          //   would list exactly one thing. It is hidden for EVERYONE in that case, including
+          //   administrators: a control that offers one option is not a control.
+          //
+          //   `canSelectModel` — may this person choose? With several models but no permission
+          //   the chip is hidden too, rather than shown disabled. A greyed-out chevron on a
+          //   task someone is actively using reads as a broken control, and the model still
+          //   runs perfectly well without anyone touching it.
+          //
+          // `modelChoices` is the AVAILABLE list, not the raw one: a model the backend cannot
+          // serve is not an option anyone may choose, and counting it would show a picker whose
+          // only real choice is "the one that was already selected".
           <Chip ref={modelBtnRef} slot={false} className={'ar2-chip' + (modelOpen ? ' is-menu-open' : '')}
             icon={target.baseId ? <HarnessLogo id={target.baseId} size={14} /> : undefined}
             label={(

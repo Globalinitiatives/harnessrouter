@@ -455,6 +455,11 @@ body {
 .hx-search:focus-within { border-color: var(--v2-accent); }
 .hx-search iconify-icon { font-size: 15px; flex: none; }
 .hx-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; font-size: 13px; color: var(--v2-ink); }
+
+/* WORKPLANE (Phase 6): SC 2.5.8. The wrapper is 34px tall but the input inherited a 13px line box
+   and only measured 18px, which is below the 24px minimum. Give the INPUT the height, so the
+   pointer target is the control itself and not the decorative box drawn around it. */
+.hx-search input { min-height: 24px; }
 .hx-side-fixed { flex: none; padding-top: 4px; }
 .hx-side-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 0 14px; }
 .hx-index { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 18px; border: 0; background: none; cursor: pointer;
@@ -610,6 +615,23 @@ body {
 .hx-num.is-bad { color: var(--v2-orange); }
 .hx-row-chev { color: var(--v2-cap); }
 
+/* A task's name is editable, so it must LOOK editable: the same type as a heading, with the
+   underline on hover only, so the page does not fill with blue links. The caret is a text
+   caret rather than a pointer, because clicking puts you in a field, not on a destination. */
+.hx-title-edit { cursor: text; border-radius: 4px; }
+.hx-title-edit:hover { text-decoration: underline; text-decoration-color: var(--v2-cap); text-underline-offset: 3px; }
+.hx-title-edit:focus-visible { outline: 2px solid var(--v2-accent, #3b82f6); outline-offset: 2px; }
+.hx-title-edit-wrap { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; }
+.hx-title-input { font: inherit; font-size: inherit; font-weight: 600; color: var(--v2-ink); background: #fff;
+  border: 1px solid var(--v2-line); border-radius: 6px; padding: 2px 8px; min-width: 240px; max-width: 100%; }
+.hx-title-err { font-family: var(--v2-mono); font-size: 11px; color: var(--v2-orange); }
+
+/* Runtime is administrator-only, so for everyone else the CELL and its GRID TRACK both go.
+   Dropping the cell alone would shift every column after it one place left under the wrong
+   heading: the table is a fixed track list, not auto-placement. Each breakpoint's template
+   below is the same list with the 150px Runtime track removed, in the same order. */
+.hx-no-rt .hx-thead, .hx-no-rt .hx-row { grid-template-columns: minmax(200px, 1.6fr) 168px 92px 56px 68px 62px 70px 84px 14px; }
+
 /* Add harness sheet extras (on the keys page's sheet). */
 .hx-add { width: 560px; }
 .hx-add-help { font-size: 12px; color: var(--v2-cap); margin-top: 7px; line-height: 1.5; }
@@ -634,10 +656,12 @@ body {
 .hx-index-wrap { container-type: inline-size; }
 @container (max-width: 1140px) {   /* the full grid needs 1130px; shed the id column before it can overflow */
   .hx-thead, .hx-row { grid-template-columns: minmax(170px, 1.6fr) 92px 130px 56px 68px 62px 70px 78px 14px; gap: 12px; }
+  .hx-no-rt .hx-thead, .hx-no-rt .hx-row { grid-template-columns: minmax(170px, 1.6fr) 92px 56px 68px 62px 70px 78px 14px; }
   .hx-th-id { display: none; }
 }
 @container (max-width: 900px) {
   .hx-thead, .hx-row { grid-template-columns: minmax(170px, 1.6fr) 92px 130px 56px 68px 62px 70px 14px; }
+  .hx-no-rt .hx-thead, .hx-no-rt .hx-row { grid-template-columns: minmax(170px, 1.6fr) 92px 56px 68px 62px 70px 14px; }
   .hx-th-last { display: none; }
 }
 @container (max-width: 780px) {
@@ -855,6 +879,9 @@ button.v2-social:hover { background: var(--v2-row); }
 .qs-title { font-size: 16px; font-weight: 600; color: var(--v2-ink); }
 .qs-sub { font-size: 13.5px; color: var(--v2-sec); margin-top: 5px; max-width: 560px; }
 .qs-link { font-size: 12.5px; flex: none; color: var(--v2-accent); }
+/* WORKPLANE (Phase 6): SC 2.5.8. A 12.5px label measured 15px tall. Padding grows the hit area
+   without changing the type size or the layout — the inline-flex keeps the text centred. */
+.qs-link { display: inline-flex; align-items: center; min-height: 24px; padding: 3px 2px; }
 .qs-doc { margin-top: 16px; border: 1px solid var(--v2-line); border-radius: 8px; background: var(--v2-bg); overflow: hidden; }
 .qs-doc-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid #f0eeec; }
 .qs-doc-name { font-family: var(--v2-mono); font-size: 10.5px; letter-spacing: .1em; color: var(--v2-cap); }

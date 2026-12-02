@@ -6,7 +6,7 @@ import { stashInvite, takePendingInvite } from '@/app/(app)/billing/lib';
 import { SELF_HOSTED } from '@/lib/edition';
 import { SelfHostLogin } from '@/components/SelfHostLogin';
 
-// HarnessRouter is a subscribable product over AgentStudio orgs. The sign-in org picker lists ONLY
+// Workplane is a subscribable product over AgentStudio orgs. The sign-in org picker lists ONLY
 // orgs that subscribed to HR (hr_subscribed flag). The account itself is the shared AgentStudio user.
 function hrSubscribed(orgs: Org[]): Org[] {
   return (orgs || []).filter((o) => (o as { hr_subscribed?: unknown }).hr_subscribed === '1');
@@ -72,7 +72,7 @@ function HostedLoginPage() {
   // sign-ins land on the Dashboard. Matches the verify-email landing, which also opens Quickstart.
   async function afterAuth(session: Session, dest = '/dashboard') {
     const orgs = hrSubscribed(session.orgs);
-    if (orgs.length === 0) setErr('This account has no HarnessRouter workspace yet. Ask an admin to add you, or subscribe an org.');
+    if (orgs.length === 0) setErr('This account has no Workplane workspace yet. Ask an admin to add you, or subscribe an org.');
     else if (orgs.length === 1) await enter(orgs[0].id, dest);
     else setChoices(orgs);
   }
@@ -121,7 +121,7 @@ function HostedLoginPage() {
     <div className="hr-auth">
       <div className="hr-auth-card">
         {/* eslint-disable-next-line @next/next/no-img-element -- static brand asset */}
-        <a className="hr-brand" href="https://harnessrouter.ai"><img className="hr-brand-logo" src="/brand/hr-horizontal-duo-light.png" alt="HarnessRouter" /></a>
+        <a className="hr-brand" href="https://harnessrouter.ai"><img className="hr-brand-logo" src="/brand/workplane-horizontal.svg" alt="Workplane" /></a>
         {verifyEmailAddr ? (
           <>
             <h1 style={{ marginTop: 14 }}>Check your email</h1>
@@ -208,7 +208,7 @@ function HostedLoginPage() {
                   {busy ? 'Please wait…' : mode === 'register' ? 'Create account' : 'Sign in'}
                 </button>
                 <p className="hr-auth-switch">
-                  {mode === 'register' ? 'Already have an account?' : 'New to HarnessRouter?'}{' '}
+                  {mode === 'register' ? 'Already have an account?' : 'New to Workplane?'}{' '}
                   <button type="button" onClick={() => { setErr(''); setMode(mode === 'register' ? 'signin' : 'register'); }}>
                     {mode === 'register' ? 'Sign in' : 'Create one'}
                   </button>
@@ -219,7 +219,7 @@ function HostedLoginPage() {
         ) : (
           <>
             <h1 style={{ marginTop: 14 }}>Choose workspace</h1>
-            <p className="sub">These workspaces have HarnessRouter.</p>
+            <p className="sub">These workspaces have Workplane.</p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
               {choices.map((o) => (
                 <button key={o.id} type="button" className="hr-btn" style={{ width: '100%', justifyContent: 'flex-start' }}

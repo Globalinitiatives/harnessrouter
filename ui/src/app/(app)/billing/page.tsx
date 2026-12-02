@@ -1,6 +1,6 @@
 'use client';
 
-// Billing, the org's credit center for HarnessRouter. Mirrors the ClawTrace
+// Billing, the org's credit center for Workplane. Mirrors the ClawTrace
 // credits page (balance, packages, history) on the HR design system.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { SkelRows } from '@/components/Skel';

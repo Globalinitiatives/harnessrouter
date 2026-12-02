@@ -21,7 +21,13 @@ const AGENTS = [
 const NEXT = [
   { title: 'Create a harness', body: 'Prompt + runtime + model, reusable', href: '/harnesses' },
   { title: 'Run your first task', body: 'Send a message, watch the trace', href: '/harnesses?h=codex' },
-  { title: 'Field an arena run', body: 'Compare configurations on one task', href: '/arena' },
+  // WORKPLANE: Phase 5, audit row 16 (ADAPT) — this link pointed at /arena, which does not
+  // exist as a route. It was a dead link on a page that only renders once a user has finished
+  // all four onboarding steps, so nobody hits it during onboarding and the rot goes unseen.
+  // Arena is not a Workplane concept and there is nothing to restore it from, so the card now
+  // offers the real thing a user can do next with more than one project in front of them:
+  // Projects, which is what Workplane added in Phase 4.
+  { title: 'Group the work into a project', body: 'Keep related harnesses and environments together', href: '/projects' },
 ];
 const fmtKb = (bytes: number) => `${(bytes / 1024).toFixed(1)} kB`;
 
@@ -74,7 +80,7 @@ export default function QuickstartPage() {
     <section className="qs" id="view-quickstart">
       <header className="qs-head">
         <h1>Connect a coding agent</h1>
-        <p>Copy the guide, paste it into your coding agent, then type the product you want to build. Your agent writes the product; HarnessRouter runs the agents behind it.</p>
+        <p>Copy the guide, paste it into your coding agent, then type the product you want to build. Your agent writes the product; Workplane runs the agents behind it.</p>
         <div className="qs-progress">
           <span className="qs-progress-label">{allDone ? 'All steps done' : `${done} of 4 steps done`}</span>
           <span className="qs-bar"><span className={'qs-bar-fill' + (allDone ? ' is-done' : '')} style={{ width: `${Math.round((done / 4) * 100)}%` }} /></span>
@@ -111,7 +117,7 @@ export default function QuickstartPage() {
             <div className="qs-card-head">
               <div>
                 <div className="qs-title">Ask it to build</div>
-                <div className="qs-sub">Describe the product or feature you want. The coding agent builds the product interface and connects your backend to server-side agents through HarnessRouter.</div>
+                <div className="qs-sub">Describe the product or feature you want. The coding agent builds the product interface and connects your backend to server-side agents through Workplane.</div>
               </div>
             </div>
             {/* Which agent you use decides nothing in step 01 — the guide is the same text for all
@@ -130,7 +136,7 @@ export default function QuickstartPage() {
               <div className="qs-mock-file">
                 {/* eslint-disable-next-line @next/next/no-img-element -- the agent's own mark, a static asset */}
                 <span className="qs-mock-mark"><img src={agent.logo} alt="" aria-hidden="true" /></span>
-                <div><div className="qs-mock-file-name">HarnessRouter AGENTS.md</div><div className="qs-mock-file-meta">Pasted text · {size}</div></div>
+                <div><div className="qs-mock-file-name">Workplane AGENTS.md</div><div className="qs-mock-file-meta">Pasted text · {size}</div></div>
                 <span className="qs-mock-x" aria-hidden="true">✕</span>
               </div>
               <div className="qs-mock-prompt">Build a product-launch video agent.</div>
@@ -178,7 +184,7 @@ export default function QuickstartPage() {
             <div className="qs-flow">
               <div className="qs-flow-box">Your product</div>
               <span className="qs-flow-arrow" aria-hidden="true">→</span>
-              <div className="qs-flow-box is-cloud">HarnessRouter Cloud</div>
+              <div className="qs-flow-box is-cloud">Workplane Cloud</div>
             </div>
             <div className="qs-flow-note">Tasks in · progress, files, artifacts, and results out. Hosted tasks run the selected harness in an isolated sandbox.</div>
             <div className="qs-actions qs-actions-last">
@@ -191,7 +197,7 @@ export default function QuickstartPage() {
         {allDone && (
           <div className="qs-done">
             <div className="qs-done-kicker">CONNECTED</div>
-            <div className="qs-done-title">Your product can now run agents through HarnessRouter.</div>
+            <div className="qs-done-title">Your product can now run agents through Workplane.</div>
             <div className="qs-next">
               {NEXT.map((n) => (
                 <Link key={n.title} className="qs-next-card" href={n.href}><span className="qs-next-title">{n.title}</span><span className="qs-next-body">{n.body}</span></Link>

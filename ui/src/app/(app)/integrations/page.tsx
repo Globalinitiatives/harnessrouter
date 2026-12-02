@@ -48,7 +48,7 @@ interface ProviderMeta {
 interface Doc {
   integrations: Integration[];
   model_map: Record<string, string>;
-  /** the hosted console, where a HarnessRouter API key's credit is bought and topped up */
+  /** the hosted console, where a Workplane API key's credit is bought and topped up */
   hosted_console?: string;
   /** Images route separately from chat: the integration serving your chat models is usually not
    *  the one serving images, and an image model in a chat picker is a broken choice. */
@@ -142,7 +142,7 @@ export default function IntegrationsPage() {
     }
     setEditing((cur) => cur ? {
       ...cur,
-      name: cur.name.trim() || (typeof payload.name === 'string' && payload.name.trim()) || 'HarnessRouter API',
+      name: cur.name.trim() || (typeof payload.name === 'string' && payload.name.trim()) || 'Workplane API',
       provider: 'harnessrouter',
       config: { ...cur.config, api_key: key,
                 ...(payload.endpoint ? { base_url: payload.endpoint } : {}),
@@ -162,11 +162,11 @@ export default function IntegrationsPage() {
       if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail || `${r.status}`);
       const j = await r.json() as { code: string; url: string };
       // The hosted steps run inside this window, in a dialog over the form; the poll below carries the key.
-      setHandoff({ code: j.code, url: j.url, state: 'waiting', frame: true, note: 'Finish in the HarnessRouter window. The key lands here on its own.' });
+      setHandoff({ code: j.code, url: j.url, state: 'waiting', frame: true, note: 'Finish in the Workplane window. The key lands here on its own.' });
     } catch (e) {
       // The answer belongs under the card the click came from; the page notice sits behind the modal.
       setHandoff({ code: '', url: '', state: 'failed', frame: false,
-                   note: (e instanceof Error && e.message) || 'HarnessRouter could not be reached. Get a key again.' });
+                   note: (e instanceof Error && e.message) || 'Workplane could not be reached. Get a key again.' });
     }
   }
 
@@ -339,7 +339,7 @@ export default function IntegrationsPage() {
                       disabled={Boolean(editingOriginal)}
                       onClick={() => setEditing({ ...editing, provider: 'harnessrouter', config: {} })}>
                       <span className="itg-hosted-head">
-                        <strong>HarnessRouter API</strong>
+                        <strong>Workplane API</strong>
                         <a className="itg-hosted-link" href="#get-key"
                           onClick={(e) => { e.preventDefault(); e.stopPropagation(); setEditing({ ...editing, provider: 'harnessrouter', config: editing.provider === 'harnessrouter' ? editing.config : {} }); void getKey(); }}>
                           Get a key ↗</a>
@@ -625,7 +625,7 @@ export default function IntegrationsPage() {
               onClick={() => setHandoff((h) => h ? { ...h, frame: false } : h)}>
               <iconify-icon icon="tabler:x"></iconify-icon>
             </button>
-            <iframe className="itg-frame-view" title="HarnessRouter" allow="clipboard-write"
+            <iframe className="itg-frame-view" title="Workplane" allow="clipboard-write"
               src={handoff.url + (handoff.url.includes('?') ? '&' : '?') + 'embed=1'} />
           </section>
         </div>

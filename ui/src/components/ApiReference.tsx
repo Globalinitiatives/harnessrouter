@@ -1,5 +1,5 @@
 'use client';
-// The full HarnessRouter API reference, rendered with the premiere apidoc components
+// The full Workplane API reference, rendered with the premiere apidoc components
 // (method chips, param tables, syntax-highlighted code cards). Lives on the AGENTS.md
 // page; the old per-harness workbench Integrate tab was merged into this and removed.
 // Pass harnessId/additionalHeaders to scope the examples to one harness; omit them for
@@ -55,15 +55,30 @@ export function ApiReference({ harnessId, additionalHeaders, model: modelIn }: {
 }) {
   const addHdrs = (additionalHeaders || []).filter(Boolean);
   const hid = harnessId || '{harness_id}';
-  const apiBase = `https://api.harnessrouter.ai/${hid}/v1`;   // task runs (per-agent)
-  const mgmtBase = 'https://api.harnessrouter.ai/v1';         // everything else
+  // WORKPLANE (Phase 5): these were hardcoded to upstream's HOSTED api host. This reference is
+  // 463 lines of copy-paste-ready examples, so a user on a self-hosted instance would copy a
+  // command that sends their request — and their bearer token — to a third party, and it is not
+  // even the right host for this install.
+  //
+  // window.location.origin is the console's own host, which is where a self-hosted user reaches
+  // their gateway; TaskChat share links, the plugins OAuth callback and the integrations
+  // instance field already use it. The BFF cannot supply this: HARNESS_GATEWAY_URL is a
+  // server-side env var and this component renders in the browser.
+  //
+  // The origin is read once on mount and the reference renders nothing until it resolves, so a
+  // base URL is never printed as 'undefined'.
+  const [origin, setOrigin] = useState('');
+  React.useEffect(() => setOrigin(window.location.origin), []);
+  const apiBase = `${origin}/${hid}/v1`;   // task runs (per-agent)
+  const mgmtBase = `${origin}/v1`;         // everything else
+  if (!origin) return null;
   const model = modelIn || 'gpt-5.5';
 
   return (
     <div className="apidoc">
       <h2>API reference</h2>
       <p className="hr-meta" style={{ maxWidth: 760 }}>
-        HarnessRouter speaks the <b>OpenAI Responses API</b>. Point any OpenAI SDK&apos;s base URL at your
+        Workplane speaks the <b>OpenAI Responses API</b>. Point any OpenAI SDK&apos;s base URL at your
         harness endpoint and it works unmodified, streaming, multi-turn chaining, and file in/out. The
         model field selects the paired LLM; the harness itself is the path.
       </p>

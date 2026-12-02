@@ -1,4 +1,4 @@
-# Self-hosted HarnessRouter.
+# Self-hosted Workplane.
 #
 #   1. cp .env.example .env      and put YOUR provider key in it
 #   2. docker compose up -d

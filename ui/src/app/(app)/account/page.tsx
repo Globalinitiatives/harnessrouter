@@ -1,96 +1,46 @@
-'use client';
+// /account is now /myaccount/security.
+//
+// WHY A REDIRECT RATHER THAN A DUPLICATE. The route split moved this page's two operations -- change password and delete account --
+// to /myaccount/security, alongside the USERNAME field that /profile used to own. /account
+// is in bookmarks, so it has to keep working, but rendering it again would leave two copies
+// of a page whose delete button removes the person's account, and two copies of an
+// irreversible action is a much worse problem than two copies of a settings form.
+//
+// WHY SERVER-SIDE. `redirect()` in a server component is decided before any markup exists, so there
+// is no moment where the old heading flashes and then changes, and no client router to depend on.
+// The alternative -- a client component calling `router.replace()` -- needs the page to be
+// interactive first, and for anyone whose JavaScript did not run the old URL would serve this stub.
+//
+// HOW IT ACTUALLY REDIRECTS, measured on this tree, because three plausible explanations were wrong
+// and the first drafts of these comments asserted the wrong ones.
+//
+//   1. "A static route prerenders redirect() into a 200." These routes did show as `○ /account` in
+//      `next build`, so the route type was static. That was not the cause of anything: adding
+//      `dynamic = 'force-dynamic'` flips them to `ƒ` and the HTTP status does not change.
+//   2. "It should be a 307 with a Location header." It is not. A document request and an RSC request
+//      both answer 200, six times out of six.
+//   3. "The redirect is baked into the page." It is not baked in -- the 200 body carries the
+//      instruction explicitly, and that one line IS the whole response:
+//
+//        self.__next_f.push([1,"7:E{\"digest\":\"NEXT_REDIRECT;replace;/myaccount/security;307;\"}"])
+//
+//      Next serializes the thrown redirect into the RSC payload and the CLIENT router performs the
+//      move. The page renders no markup of its own.
+//
+// So the redirect is correct, and `force-dynamic` is kept because it stops `next build` from
+// treating a redirect as prerenderable content -- which is what makes the reported route type honest
+// rather than accidental.
+//
+// WHAT IT COST TO FIND OUT, recorded because the wrong turns are the ones worth keeping. An earlier
+// draft of this comment claimed a real 3xx; a probe then measured status 200 and concluded the
+// redirect was broken; `force-dynamic` was applied on that conclusion and changed nothing observable.
+// The real false signal came from the audit harness, which reported "/account stuck, empty h1" on 4
+// of 6 navigations because settle() samples the document while the client router is still acting,
+// and a redirect page is briefly EMPTY. The redirect was correct throughout.
+import { redirect } from 'next/navigation';
 
-// Account, security settings: change password, delete account.
-import { useState } from 'react';
-import { useRouter } from 'next/navigation';
-import { getSession, changePassword, deleteAccount, logout } from '@/lib/auth';
+export const dynamic = 'force-dynamic';
 
-export default function AccountPage() {
-  const router = useRouter();
-  const s = getSession();
-  const [curPw, setCurPw] = useState('');
-  const [newPw, setNewPw] = useState('');
-  const [pwMsg, setPwMsg] = useState('');
-  const [pwBusy, setPwBusy] = useState(false);
-  const [delOpen, setDelOpen] = useState(false);
-  const [delPw, setDelPw] = useState('');
-  const [delErr, setDelErr] = useState('');
-  const [delBusy, setDelBusy] = useState(false);
-
-  async function onChangePassword(e: React.FormEvent) {
-    e.preventDefault();
-    setPwMsg('');
-    setPwBusy(true);
-    try {
-      await changePassword(curPw, newPw);
-      setPwMsg('Password updated.');
-      setCurPw(''); setNewPw('');
-    } catch (err) {
-      setPwMsg(err instanceof Error ? err.message : 'Could not change password.');
-    } finally {
-      setPwBusy(false);
-    }
-  }
-
-  async function onDelete() {
-    setDelErr('');
-    setDelBusy(true);
-    try {
-      await deleteAccount(delPw, delPw ? '' : 'DELETE');
-      logout();
-      router.replace('/login');
-    } catch (err) {
-      setDelErr(err instanceof Error ? err.message : 'Could not delete account.');
-      setDelBusy(false);
-    }
-  }
-
-  return (
-    <div className="hr-wrap hrb-content" style={{ maxWidth: 640 }}>
-      <div className="hr-card" style={{ padding: 20 }}>
-        <h2 className="hr-h2" style={{ marginBottom: 4 }}>Account</h2>
-        <div className="hr-meta" style={{ marginBottom: 16 }}>{s?.member?.email}</div>
-        <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>Change password</div>
-        <form onSubmit={onChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 360 }}>
-          <input className="hr-input" type="password" placeholder="Current password" autoComplete="current-password"
-            value={curPw} onChange={(e) => setCurPw(e.target.value)} required />
-          <input className="hr-input" type="password" placeholder="New password (at least 8 characters)" autoComplete="new-password"
-            value={newPw} onChange={(e) => setNewPw(e.target.value)} required minLength={8} />
-          {pwMsg ? <div style={{ fontSize: 12.5, color: pwMsg === 'Password updated.' ? '#1F7A3D' : '#B42318' }}>{pwMsg}</div> : null}
-          <button className="hr-btn primary" type="submit" disabled={pwBusy} style={{ alignSelf: 'flex-start' }}>
-            {pwBusy ? 'Saving...' : 'Change password'}
-          </button>
-        </form>
-        <div style={{ fontSize: 12.5, color: 'var(--mute, #5B5D66)', marginTop: 8 }}>
-          Signed up with Google and have no password yet? Use the reset link on the sign-in page to set one.
-        </div>
-      </div>
-
-      <div className="hr-card" style={{ padding: 20, borderColor: '#FECACA' }}>
-        <div style={{ fontSize: 14, fontWeight: 600, color: '#991B1B', marginBottom: 6 }}>Delete account</div>
-        <div style={{ fontSize: 13, color: 'var(--mute, #5B5D66)', lineHeight: 1.6, marginBottom: 12 }}>
-          Deleting your account signs you out everywhere immediately. Your data is kept for 30 days,
-          then permanently removed. To restore within 30 days, email contact@harnessrouter.ai from this address.
-        </div>
-        {delOpen ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 360 }}>
-            <input className="hr-input" type="password" placeholder="Your password (Google-only accounts: leave blank)"
-              autoComplete="current-password" value={delPw} onChange={(e) => setDelPw(e.target.value)} />
-            {delErr ? <div style={{ fontSize: 12.5, color: '#B42318' }}>{delErr}</div> : null}
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button className="hr-btn ghost" onClick={() => setDelOpen(false)} disabled={delBusy}>Cancel</button>
-              <button className="hr-btn" style={{ background: '#B42318', borderColor: '#B42318', color: '#fff' }}
-                onClick={onDelete} disabled={delBusy}>
-                {delBusy ? 'Deleting...' : 'Delete account'}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button className="hr-btn ghost" style={{ color: '#991B1B', borderColor: '#FECACA' }} onClick={() => setDelOpen(true)}>
-            Delete my account
-          </button>
-        )}
-      </div>
-    </div>
-  );
+export default function AccountRedirect() {
+  redirect('/myaccount/security');
 }

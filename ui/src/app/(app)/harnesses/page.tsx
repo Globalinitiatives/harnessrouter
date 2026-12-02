@@ -17,12 +17,14 @@ import { CopyId } from '@/components/CopyId';
 import { ConfigChat, ShareModal, type ConvTotals } from '@/components/TaskChat';
 import { HarnessSettings } from '@/components/HarnessSettings';
 import { OOB, oobById, oobDefaultModel, oobModels, useModelCatalog, createCustom, listCustom, deleteSession, getHarnessPlugs,
-         type CustomHarness } from '@/lib/harness';
+         cloneCustom, cloneFromOob, renameSession, type CustomHarness } from '@/lib/harness';
 import { useConvState, usePaneState, setPaneState, getPaneState } from '@/lib/conversation';
 import { fetchHarnessRows, groupByHarness, timeAgo, p95Of, avgCreditsOf, RUNNING, TERMINAL_OK, TERMINAL_BAD,
          type HarnessRow, type TraceCard, fetchHarnessTasks, sortByActivity } from '@/lib/revamp-data';
 import { track } from '@/lib/analytics';
 import { getCurrentWorkspaceRef } from '@/lib/workspace';
+import { SELF_HOSTED } from '@/lib/edition';
+import { useInstancePermissions } from '@/lib/use-instance-permissions';
 import { useEscape } from '@/lib/useEscape';
 import { getConvState, type UserMsg } from '@/lib/conversation';
 
@@ -83,6 +85,41 @@ export default function HarnessesPage() {
     try { window.localStorage.setItem('hx.groups', JSON.stringify(next)); } catch { /* private mode */ }
     return next;
   });
+  // The system group is a permission, not a layout choice: `view_sys_agents` decides whether
+  // the section exists for this viewer at all. The gateway answers, because a console that
+  // decided this locally would be a second authorization source — the exact failure this
+  // project has already shipped twice. `answered` gates the reveal so the section is never
+  // briefly shown and then withdrawn, which would read as a rendering fault.
+  const wpInstance = useInstancePermissions();
+  const mayViewSysAgents = wpInstance.answered && wpInstance.may('view_sys_agents');
+  // The Runtime column (which backend and model an agent runs on) is administrator-only.
+  // It is not cosmetic: the backend and model name an agent's execution target, which is
+  // exactly the detail an ordinary member of a shared instance has no business reading off
+  // a table listing other people's agents.
+  //
+  // The flag comes from the gateway's own `administrator` answer on the same
+  // /permissions/self response the tree already reads -- no second request, and no local
+  // role check that could disagree with it. `answered` is required so the column is not
+  // shown and then withdrawn a moment later, which reads as a rendering fault.
+  //
+  // Removing the column is a CSS change as well as a markup one: the table is a fixed
+  // 10-track grid, and dropping a cell without its track would shift every column after it
+  // one place left under the wrong heading. See `hx-no-rt` in v2.css.
+  const showRuntime = wpInstance.answered && !!wpInstance.permissions?.administrator;
+  // Cloning, per group. `clone_agents` covers copying one of your OWN agents; `clone_sys_agents`
+  // covers forking a SYSTEM harness, which is shared product surface and so a separate grant.
+  // Same fail-closed posture as everything else read from this answer: until the gateway has
+  // answered, neither `+` is offered, and a permission that resolves false hides the button
+  // rather than showing one that would be refused on click.
+  const mayCloneAgents = wpInstance.answered && wpInstance.may('clone_agents');
+  const mayCloneSysAgents = wpInstance.answered && wpInstance.may('clone_sys_agents');
+  // Whether this person may choose the model a task runs on. Read from the same gateway answer
+  // as everything else on this page, and passed down to the composer rather than fetched there:
+  // one read, one answer, one place that can disagree with itself.
+  const maySelectLlm = wpInstance.answered && wpInstance.may('can_select_llm');
+  // Which group's clone modal is open, or null. One piece of state rather than two booleans,
+  // because the two modals are the same component and only one can be open at a time.
+  const [cloning, setCloning] = useState<'yours' | 'system' | null>(null);
   const [cards, setCards] = useState<TraceCard[]>([]);
   const [q, setQ] = useState('');
   // One harness is expanded at a time (an accordion), so the task refresh has one folder to keep
@@ -109,6 +146,25 @@ export default function HarnessesPage() {
   }, []);
   const [adding, setAdding] = useState(false);
   const [sharing, setSharing] = useState(false);
+  // WHICH account is signed in, so "Your Agents" can mean the signed-in user's own harnesses
+  // rather than every non-builtin harness the gateway's list let through. The gateway stamps
+  // a harness's owner as the CALLER's principal, which under Workplane is the box credential
+  // (`local@localhost`), not the account — so the identity to compare against is the signed
+  // `who` claim that /api/selfhost/session reports, never getSession()'s constant principal.
+  //
+  // '' until the fetch answers, and the filter below treats '' as "identity unknown": it then
+  // keeps rows that carry any owner at all rather than hiding everything on an unanswered
+  // question. A page that flashes empty and refills is worse than one that waits.
+  const [me, setMe] = useState('');
+  useEffect(() => {
+    let alive = true;
+    if (!SELF_HOSTED) return;
+    fetch('/api/selfhost/session')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (alive && d?.user) setMe(String(d.user)); })
+      .catch(() => { /* identity unknown: the filter falls back to "any owner" */ });
+    return () => { alive = false; };
+  }, []);
   // The Browser control: there whenever this harness includes the browser plugin, its dot alive
   // with the shown task's browser, opening the pane with or without a browser in it.
   const [hasBrowser, setHasBrowser] = useState(false);
@@ -175,21 +231,52 @@ export default function HarnessesPage() {
 
   // ── the panel: harnesses with their tasks, filtered by one search ──
   const needle = q.trim().toLowerCase();
-  const panel = useMemo(() => (rows || []).map((r) => {
+  const panel = useMemo(() => (rows || [])
+    // `view_sys_agents` is applied HERE rather than only on the group heading, because
+    // `panel` is what both groups read and what the count and the search filter see.
+    // Hiding just the heading would leave the sixteen built-ins reachable through search,
+    // which is not a permission -- it is a heading that is missing.
+    //
+    // The gateway cannot answer this for us and the reason is structural, not an oversight:
+    // the built-ins come from the console's own `OOB` catalog in revamp-data.ts, not from
+    // /api/harness/v1/harnesses. They are not vertex records at all -- a by-id read of
+    // `codex` 404s before any Workplane code runs -- so there is no gateway list to filter
+    // and no record to gate. The permission is still the gateway's (it is catalogued,
+    // grantable and instance-scoped); only the ENFORCEMENT point is here, because this is
+    // where the rows exist.
+    .filter((r) => r.kind !== 'builtin' || mayViewSysAgents)
+    .map((r) => {
     const tasks = tasksOf(r.id);
     const shownTasks = needle ? tasks.filter((c) => (c.title || '').toLowerCase().includes(needle)) : tasks;
     const nameHit = !needle || r.name.toLowerCase().includes(needle);
     const slice = perHarness[r.id];
     return { r, tasks: shownTasks, loaded: (slice?.pages ?? 0) > 0, more: !needle && !!slice?.cursor, loading: !!slice?.loading, visible: nameHit || shownTasks.length > 0 };
-  }).filter((x) => x.visible), [rows, tasksOf, perHarness, needle]);
+  }).filter((x) => x.visible), [rows, tasksOf, perHarness, needle, mayViewSysAgents]);
 
   // ── the header ──
   const rt = row ? runtimeOf(row) : null;
+  // The breadcrumb's second segment is the runtime -- `SamsOwnAgent / Codex · gpt-5.4`, which
+  // names the agent's backend and model. That is the same information the index table's Runtime
+  // column carries and which `showRuntime` already withholds from non-administrators, so it is
+  // gated by the same flag rather than a second rule that could disagree with the first.
+  //
+  // Dropping the SEGMENT rather than the whole breadcrumb: `crumb[0]` is the agent's name,
+  // which the caller already sees in the tree and in the title below, and losing that would
+  // leave the header with no context about which agent is open.
   const crumb = view === 'index' ? ['Agent harnesses', 'reusable agents']
-    : [harnessName || '…', rt ? [rt.name, rt.model].filter(Boolean).join(' · ') : ''];
-  const title = view === 'index' ? 'Agent harnesses' : view === 'settings' ? harnessName : (card?.title || liveFirst || (sid ? 'Task' : 'New task'));
+    : [harnessName || '…', showRuntime && rt ? [rt.name, rt.model].filter(Boolean).join(' · ') : ''];
+  // The name the person gave this task, if they renamed it in this tab. Not a second source of
+  // truth: it only covers the window between the rename landing and the refreshed card arriving,
+  // so the heading never flips back to the old prompt excerpt for a moment and then forward.
+  const [titleOverride, setTitleOverride] = useState<string | null>(null);
+  const title = view === 'index' ? 'Agent harnesses' : view === 'settings' ? harnessName
+    : titleOverride || card?.title || liveFirst || (sid ? 'Task' : 'New task');
   const pill = view === 'index' ? 'workspace' : view === 'settings' ? 'harness settings' : (sid ? taskState(card?.status) : 'draft');
 
+  // A rename belongs to the task it was made on. Without this, renaming task A and then
+  // opening task B shows A's new name on B's heading until B's own card arrives — a name the
+  // person never gave B. Cleared on every task change, not just on rename.
+  useEffect(() => { setTitleOverride(null); }, [sid]);
   const openIndex = () => { setMobileDetail(true); go({ view: 'index' }); };
   const openTask = (hid: string, s: string) => { setMobileDetail(true); go({ h: hid, sid: s }); };
   const openNew = (hid: string) => {
@@ -223,7 +310,6 @@ export default function HarnessesPage() {
           <button type="button" className={'hx-index' + (view === 'index' ? ' is-on' : '')} aria-current={view === 'index' ? 'page' : undefined} onClick={openIndex}>
             <iconify-icon icon="tabler:layout-grid"></iconify-icon>
             <span>Dashboard</span>
-            {rows && <b>{rows.length}</b>}
           </button>
           <div className="hx-div" />
         </div>
@@ -231,9 +317,9 @@ export default function HarnessesPage() {
           {!rows ? <SkelListItems rows={4} /> : panel.length === 0 ? (
             <div className="hx-empty">{needle ? 'Nothing matches that.' : 'No harnesses yet.'}</div>
           ) : ([
-            { key: 'yours' as const, label: 'Your harnesses', items: panel.filter((x) => x.r.kind !== 'builtin'), empty: needle ? '' : 'None yet. Fork a system harness, or create one.' },
+            { key: 'yours' as const, label: 'Your Agents', items: panel.filter((x) => x.r.kind !== 'builtin'), empty: needle ? '' : (mayViewSysAgents ? 'None yet. Fork a system harness, or create one.' : 'None yet. Create one to get started.') },
             { key: 'system' as const, label: 'System harnesses', items: panel.filter((x) => x.r.kind === 'builtin'), empty: '' },
-          ]).map((g) => (
+          ]).filter((g) => g.key !== 'system' || mayViewSysAgents).map((g) => (
             <div key={g.key} className={'hx-group' + (groupsOpen[g.key] || needle ? ' is-open' : '')}>
               <div className="hx-group-row">
                 <button type="button" className="hx-group-btn" aria-expanded={groupsOpen[g.key] || !!needle} onClick={() => toggleGroup(g.key)}>
@@ -241,9 +327,23 @@ export default function HarnessesPage() {
                   <span className="hx-group-label">{g.label}</span>
                   <span className="hx-group-count">{g.items.length}</span>
                 </button>
-                {/* a custom harness starts here too, not only from the dashboard */}
-                {g.key === 'yours' && (
-                  <button type="button" className="hx-ic hx-group-add" title="New harness" aria-label="New harness" onClick={() => setAdding(true)}>
+                {/* Each group's `+` opens the CLONE modal, and only for a caller who holds the
+                    capability that applies to that group's sources: `clone_agents` to copy one
+                    of your own, `clone_sys_agents` to fork a system harness. Hidden rather
+                    than disabled, and only once the gateway has answered -- a greyed-out `+`
+                    would leave a permitted user unable to tell a refusal from a pending answer.
+                    
+                    This replaces the old single `+`, which created a NEW harness from a base
+                    and sat on "Your Agents" only. Cloning is the operation that belongs here:
+                    the group already lists the sources, and "create from scratch" is still
+                    reachable from the Dashboard's New harness button. */}
+                {g.key === 'yours' && mayCloneAgents && (
+                  <button type="button" className="hx-ic hx-group-add" title="Clone one of your agents" aria-label="Clone one of your agents" onClick={() => setCloning('yours')}>
+                    <iconify-icon icon="tabler:plus"></iconify-icon>
+                  </button>
+                )}
+                {g.key === 'system' && mayCloneSysAgents && (
+                  <button type="button" className="hx-ic hx-group-add" title="Clone a system harness" aria-label="Clone a system harness" onClick={() => setCloning('system')}>
                     <iconify-icon icon="tabler:plus"></iconify-icon>
                   </button>
                 )}
@@ -314,7 +414,21 @@ export default function HarnessesPage() {
               </button>
               <div className="hx-crumb"><span>{crumb[0]}</span>{crumb[1] ? <><span className="hx-crumb-sep">/</span><span className="hx-crumb-cfg">{crumb[1]}</span></> : null}</div>
               <div className="hx-title-row">
-                <h1 className="hx-title" title={title}>{title}</h1>
+                {/* A task's NAME, editable. Until now the title was the first line of whatever
+                    the person first typed, so a task's name was really a quote of its opening
+                    prompt and changed meaning whenever a later turn ran. The gateway keeps a
+                    chosen title permanently (`title_custom`), so this only has to send it once.
+
+                    Only for a SAVED task (`sid`): a fresh draft has no session to name yet, and
+                    the name it gets is the one derived from its first message — which is the
+                    right behaviour for something nobody has committed to yet. Clicking the name
+                    turns it into a field; Enter commits, Escape reverts, blur commits. */}
+                {view === 'chat' && sid ? (
+                  <RenamableTitle sid={sid} value={title}
+                    onRenamed={(next) => { setTitleOverride(next); refresh(); }} />
+                ) : (
+                  <h1 className="hx-title" title={title}>{title}</h1>
+                )}
                 <span className={'hx-pill is-' + (view === 'chat' ? pill : 'neutral')}>{pill}</span>
                 {/* What this task has taken and cost. Credits come from the task record (the whole
                     session, priced at every settle); latency from the turns that carry it, "≥" when
@@ -365,14 +479,21 @@ export default function HarnessesPage() {
               )}
               {view === 'chat' && h && <button className="hx-secondary" type="button" onClick={() => openNew(h)}>New task</button>}
               {view === 'settings' && h && <button className="hx-secondary" type="button" onClick={() => go({ h })}>Back to tasks</button>}
-              {view === 'index' && <button className="hx-primary" type="button" onClick={() => setAdding(true)}>New harness</button>}
+              {/* Behind `clone_sys_agents`, for the same reason as the System group's `+`:
+                  this modal's base picker is built from the system harnesses (`OOB.filter(ready)`),
+                  so "New harness" is a fork of a builtin under a different label. Offering it to
+                  someone who may not fork a system harness would be the gate with a second door.
+
+                  Hidden rather than disabled, and only once the gateway has answered, matching
+                  the two `+` buttons in the tree. */}
+              {view === 'index' && mayCloneSysAgents && <button className="hx-primary" type="button" onClick={() => setAdding(true)}>New harness</button>}
             </div>
           </div>
         </header>
 
         <div className={'hx-body' + (view === 'chat' ? ' is-chat' : '')}>
           {view === 'index' && (
-            <IndexTable rows={rows} byHarness={byHarness} onOpen={(r) => {
+            <IndexTable rows={panel.filter((x) => x.visible).map((x) => x.r)} byHarness={byHarness} showRuntime={showRuntime} onOpen={(r) => {
               // Open the harness's newest task, from its own index, else a fresh draft.
               const pick = (list: TraceCard[]) => { const newest = list[0]; if (newest) openTask(r.id, newest.session_id); else openNew(r.id); };
               if (perHarness[r.id]?.pages) pick(perHarness[r.id].list); else void fetchHarnessTasks(r.id).then(({ sessions }) => pick(sortByActivity(sessions)));
@@ -394,6 +515,7 @@ export default function HarnessesPage() {
                 refresh(); setTimeout(refresh, 2500); setTimeout(refresh, 8000);
               }}
               onHarness={(id) => { if (id !== h) go({ h: id, sid }, true); }}
+              canSelectModel={maySelectLlm}
               onActivity={() => { refresh(); setTimeout(refresh, 2500); setTimeout(refresh, 8000); }}
               onTotals={setTotals}
               onSaved={reloadCustom} />
@@ -441,21 +563,113 @@ export default function HarnessesPage() {
       {adding && (
         <AddHarness onClose={() => setAdding(false)} existing={(rows || []).filter((r) => r.kind !== 'builtin').length}
           onCreated={(id) => { setAdding(false); reloadCustom(); refresh(); openSettings(id); }} />
-      )}
+        )}
+        {/* The clone modal, for whichever group's `+` was pressed. Sources come from the same
+            filtered panel the tree renders, so the list offered here can never contain an agent
+            the caller was not already shown -- a modal that listed something the sidebar hides
+            would undo the very gate that hid it. */}
+        {cloning === 'yours' && (
+          <CloneHarness
+            source={panel.filter((x) => x.visible && x.r.kind !== 'builtin').map((x) => ({ id: x.r.id, name: x.r.name, base: runtimeOf(x.r).baseId }))}
+            title="Clone one of your agents"
+            sub="Copy one of your agents, then change the copy. The original is left untouched."
+            onClose={() => setCloning(null)}
+            onCreated={(id) => { setCloning(null); reloadCustom(); refresh(); openSettings(id); }} />
+        )}
+        {cloning === 'system' && (
+          <CloneHarness
+            source={panel.filter((x) => x.visible && x.r.kind === 'builtin').map((x) => ({ id: x.r.id, name: x.r.name }))}
+            title="Clone a system harness"
+            sub="Fork a system harness into one of your own, then configure it as yours."
+            onClose={() => setCloning(null)}
+            onCreated={(id) => { setCloning(null); reloadCustom(); refresh(); openSettings(id); }} />
+        )}
     </section>
   );
 }
 
+// ── a task's name: shown as a heading, edited in place on click ────────────────────────────
+//
+// Why this exists at all: a task used to be named after the first line of its first message, so
+// the name was really a quotation of the opening prompt, and it kept being rewritten by later
+// turns. The gateway has always been able to hold a chosen title permanently (`title_custom` on
+// the card, honoured by `_card_title` on every later turn); what was missing was any way to set
+// one from the console. This is that way, and only that — no local state becomes the truth, the
+// gateway does.
+//
+// The optimistic update is deliberate and narrow: the heading changes the moment Enter is
+// pressed, because waiting for a round trip to see your own edit is worse than the rare case
+// where the write fails. On failure the field is restored and an error is shown, so a rename
+// that did not take is visible rather than silently reverted behind the person's back.
+function RenamableTitle({ sid, value, onRenamed }: { sid: string; value: string; onRenamed: (next: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // A different task opened under the same component instance: re-seed rather than showing the
+  // previous task's name in an open editor.
+  useEffect(() => { if (!editing) setDraft(value); }, [value, editing]);
+
+  function start() { setDraft(value); setErr(''); setEditing(true); }
+  // Autofocus after the element exists; a ref-based focus in the click handler fires before the
+  // input is mounted, so the caret silently never lands and the first keystroke is lost.
+  useEffect(() => { if (editing) inputRef.current?.select(); }, [editing]);
+
+  async function commit() {
+    const next = draft.trim();
+    // Unchanged, or emptied: the gateway refuses an empty title (400 invalid_title), so clearing
+    // the box is not a rename the UI should attempt. Escape is the way out.
+    if (!next || next === value) { setEditing(false); setErr(''); return; }
+    setBusy(true); setErr('');
+    try {
+      await renameSession(sid, next);
+      onRenamed(next);
+      setEditing(false);
+    } catch (e) {
+      // Keep the editor open with the person's text in it: closing it here would throw away
+      // what they typed and make them start again for a failure they did nothing to cause.
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(false); }
+  }
+
+  if (!editing) {
+    return (
+      <h1 className="hx-title hx-title-edit" title={`${value} — click to rename`}
+        onClick={start} role="button" tabIndex={0}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); start(); } }}>
+        {value}
+      </h1>
+    );
+  }
+  return (
+    <span className="hx-title-edit-wrap">
+      <input ref={inputRef} className="hx-title-input" aria-label="Task name" value={draft}
+        autoFocus maxLength={120} disabled={busy}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') { e.preventDefault(); void commit(); }
+          else if (e.key === 'Escape') { e.preventDefault(); setEditing(false); setErr(''); }
+        }}
+        onBlur={() => { if (!busy) void commit(); }} />
+      {err && <span className="hx-title-err" role="alert">{err}</span>}
+    </span>
+  );
+}
+
 // ── the index: every harness, its health and its numbers over the last 7 days ─────────────
-function IndexTable({ rows, byHarness, onOpen }: {
+function IndexTable({ rows, byHarness, onOpen, showRuntime }: {
   rows: HarnessRow[] | null; byHarness: Map<string, TraceCard[]>; onOpen: (r: HarnessRow) => void;
+  showRuntime: boolean;
 }) {
   return (
-    <div className="hx-index-wrap">
+    <div className={'hx-index-wrap' + (showRuntime ? '' : ' hx-no-rt')}>
       <div className="hx-index-note">{rows ? `${rows.length} ${rows.length === 1 ? 'harness' : 'harnesses'} · last 7 days` : ''}</div>
       <div className="hx-card">
         <div className="hx-thead" aria-hidden="true">
-          <span>Harness</span><span className="hx-th-id">Harness ID</span><span>Health</span><span className="hx-th-rt">Runtime</span>
+          <span>Harness</span><span className="hx-th-id">Harness ID</span><span>Health</span>
+          {showRuntime && <span className="hx-th-rt">Runtime</span>}
           <span className="hx-th-n">Tasks</span><span className="hx-th-n hx-th-success">Success</span><span className="hx-th-n hx-th-p95">P95</span><span className="hx-th-n hx-th-cpt">Cr / task</span>
           <span className="hx-th-last">Last activity</span><span />
         </div>
@@ -475,10 +689,12 @@ function IndexTable({ rows, byHarness, onOpen }: {
               </span>
               <span className="hx-row-id hx-th-id" onClick={(e) => e.stopPropagation()}><CopyId value={r.id} /></span>
               <span className={'hx-health is-' + health}><i aria-hidden="true" />{health}</span>
-              <span className="hx-row-rt hx-th-rt">
-                <HarnessLogo id={rt.baseId} size={16} />
-                <span><b>{rt.name}</b>{rt.model ? <small>{rt.model}</small> : null}</span>
-              </span>
+              {showRuntime && (
+                <span className="hx-row-rt hx-th-rt">
+                  <HarnessLogo id={rt.baseId} size={16} />
+                  <span><b>{rt.name}</b>{rt.model ? <small>{rt.model}</small> : null}</span>
+                </span>
+              )}
               <span className="hx-num hx-th-n">{s.tasks7d}</span>
               <span className={'hx-num hx-th-n hx-th-success' + (bad ? ' is-bad' : '')}>{s.success != null ? `${Math.round(s.success * 100)}%` : '—'}</span>
               <span className="hx-num hx-th-n hx-th-p95">{p95Of(byHarness.get(r.id)) ?? '—'}</span>
@@ -489,6 +705,75 @@ function IndexTable({ rows, byHarness, onOpen }: {
           );
         })}
       </div>
+    </div>
+  );
+}
+
+// ── clone an agent: copy one of your own, or a system harness, into a new one of yours ────
+//
+// Two callers, one modal, because the operation is the same and only the source list differs:
+//   - "Your Agents" clones one of the caller's OWN agents (full copy, instructions and all);
+//   - "System harnesses" clones a builtin, which is a fork of shared product surface.
+// The capability differs per caller (`clone_agents` vs `clone_sys_agents`), and each caller
+// only offers the `+` when it holds the one that applies to it.
+//
+// A clone is `createCustom`, not a write to the source: the original is never modified, so
+// there is nothing here to lose and no confirmation step worth the click.
+function CloneHarness({ source, title, sub, onClose, onCreated }: {
+  source: { id: string; name: string; base?: string }[];
+  title: string;
+  sub: string;
+  onClose: () => void;
+  onCreated: (id: string) => void;
+}) {
+  const [pick, setPick] = useState(source[0]?.id || '');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  useEscape(true, () => { if (!busy) onClose(); });
+  const chosen = source.find((s) => s.id === pick);
+
+  async function submit() {
+    if (!pick || busy) return;
+    setBusy(true); setErr('');
+    try {
+      // `cloneFromOob` for a builtin, `cloneCustom` for one of the caller's own agents: both
+      // helpers already exist in harness.ts and do exactly these two copies, so this reuses
+      // them rather than re-implementing a create-with-base and hoping the two stay in step.
+      // The branch is on the SOURCE's kind, which the caller knows, not on a lookup that
+      // could guess wrong for an own agent whose id happens to look like a builtin's.
+      const c = chosen?.base ? await cloneCustom(pick) : await cloneFromOob(pick);
+      if (!c) throw new Error('nothing was cloned');
+      onCreated(c.id);
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); setBusy(false); }
+  }
+
+  return (
+    <div className="ak-scrim" onMouseDown={() => { if (!busy) onClose(); }}>
+      <section className="ak-modal hx-add" role="dialog" aria-modal="true" aria-labelledby="hxCloneTitle" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="ak-modal-body">
+          <h2 id="hxCloneTitle">{title}</h2>
+          <p className="ak-modal-sub">{sub}</p>
+          <div className="ak-field">
+            <div className="ak-field-k">Clone from</div>
+            <div className="hx-bases" role="radiogroup" aria-label="Clone from">
+              {source.map((s) => (
+                <button key={s.id} type="button" role="radio" aria-checked={pick === s.id} className={'hx-base' + (pick === s.id ? ' is-on' : '')}
+                  onClick={() => setPick(s.id)}>
+                  <HarnessLogo id={s.base ? (oobById(s.base)?.id || s.base) : s.id} size={18} />
+                  <span className="hx-base-copy"><b>{s.name}</b></span>
+                </button>
+              ))}
+            </div>
+            <div className="hx-add-help">The copy is yours to change. The original is not touched.</div>
+          </div>
+          {err && <div className="ak-err" style={{ marginTop: 14 }} role="alert">Could not clone the agent. {err}</div>}
+        </div>
+        <div className="ak-modal-foot">
+          <span className="hx-add-next">You land in settings to review what the copy inherited.</span>
+          <button className="ak-secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button>
+          <button className="ak-primary" type="button" onClick={() => void submit()} disabled={busy || !pick}>{busy ? 'Cloning…' : 'Clone and configure'}</button>
+        </div>
+      </section>
     </div>
   );
 }

@@ -39,7 +39,7 @@ export function SelfHostLogin({ next }: { next: string }) {
     <div className="sh-login">
       <form className="sh-login-card" onSubmit={submit}>
         {/* eslint-disable-next-line @next/next/no-img-element -- static brand asset, no layout shift */}
-        <img className="sh-login-mark" src="/brand/hr-horizontal-duo-light.png" alt="HarnessRouter" />
+        <img className="sh-login-mark" src="/brand/workplane-horizontal.svg" alt="Workplane" />
         <p className="sh-login-sub">Sign in to this instance.</p>
 
         {err ? <div className="notice error" role="alert">{err}</div> : null}
@@ -60,9 +60,15 @@ export function SelfHostLogin({ next }: { next: string }) {
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
 
+        {/* WORKPLANE (Phase 5, audit row 26): the hint named only the box credential, so on a
+            multi-user instance it told a real account holder that their password was the wrong one.
+            Both paths are real — a Workplane account is checked first, then the operator
+            credential — so the form now says which is which. The box credential is deliberately
+            still described: it stays the way in when Workplane is off or the gateway is down, and
+            that has to remain discoverable or a failed upgrade becomes un-recoverable from here. */}
         <p className="sh-login-hint">
-          First sign-in uses <code>HR_AUTH_USER</code> and <code>HR_AUTH_PASSWORD</code> from the
-          container. You can change them from your profile once you are in.
+          Sign in with your Workplane account. An administrator can also sign in with the
+          container&rsquo;s <code>HR_AUTH_USER</code> and <code>HR_AUTH_PASSWORD</code>.
         </p>
       </form>
     </div>

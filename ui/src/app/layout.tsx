@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import { IBM_Plex_Sans, IBM_Plex_Mono, Schibsted_Grotesk, Inter, JetBrains_Mono } from 'next/font/google';
 
-// Unified with the HarnessRouter marketing landing: paper theme + accent blue (#285AFF)
+// Unified with the Workplane marketing landing: paper theme + accent blue (#285AFF)
 // and IBM Plex Sans/Mono with a Schibsted Grotesk display face for the wordmark.
 import '@/studio/styles/tokens.css';
 import '@/studio/styles/chrome.css';
@@ -17,6 +17,8 @@ import './hr-billing.css';
 // v2 re-skin: MUST load last — its :root remaps every legacy token (fonts, inks, accent) so
 // un-migrated pages inherit the v2 look without edits. See harness_router_v2_design/CLAUDE.md.
 import './v2.css';
+// WORKPLANE (Phase 11): shared product presentation, loaded after the upstream skin.
+import './workplane-ui.css';
 
 const sans = IBM_Plex_Sans({ variable: '--font-ibm-sans', subsets: ['latin'], weight: ['400', '500', '600', '700'] });
 const mono = IBM_Plex_Mono({ variable: '--font-ibm-mono', subsets: ['latin'], weight: ['400', '500', '600'] });
@@ -35,16 +37,16 @@ const DESC = SELF_HOSTED
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE),
-  title: { default: 'HarnessRouter: one API for every coding agent', template: '%s · HarnessRouter' },
+  title: { default: 'Workplane: run coding agents on your work', template: '%s · Workplane' },
   description: DESC,
-  applicationName: 'HarnessRouter',
+  applicationName: 'Workplane',
   keywords: ['coding agent API', 'Codex', 'Claude Code', 'Hermes', 'agent harness', 'AI agent router'],
   openGraph: {
-    type: 'website', siteName: 'HarnessRouter', url: SITE,
-    title: 'HarnessRouter, one API for every coding agent', description: DESC,
+    type: 'website', siteName: 'Workplane', url: SITE,
+    title: 'Workplane, run coding agents on your work', description: DESC,
     images: ['/icon.png'],
   },
-  twitter: { card: 'summary', title: 'HarnessRouter', description: DESC, images: ['/icon.png'] },
+  twitter: { card: 'summary', title: 'Workplane', description: DESC, images: ['/icon.png'] },
   robots: SELF_HOSTED ? { index: false, follow: false } : { index: true, follow: true },
 };
 

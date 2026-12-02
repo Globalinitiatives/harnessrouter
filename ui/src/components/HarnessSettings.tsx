@@ -23,6 +23,10 @@ import { SELF_HOSTED } from '@/lib/edition';
 import { CloudUploadDialog } from '@/components/CloudUploadDialog';
 import { listEnvironments, type Environment } from '@/lib/environments';
 import { statusOne, type CloudStatus } from '@/lib/cloud-upload';
+// WORKPLANE (Phase 8): the gateway decides what this person may do with this agent --
+// open its settings, delete it, send it to the cloud. The console does not decide that
+// locally; see use-agent-permissions.ts for why a second answer here would be a bug.
+import { useAgentPermissions } from '@/lib/use-agent-permissions';
 
 type Skill = CustomHarness['skills'][number];
 const isOwnSkill = (s: Skill) => Boolean((s.files && s.files.length) || (s as { content?: string }).content || s.blob);
@@ -241,6 +245,37 @@ export function HarnessSettings({ id, embedded = false, onNavigate }: {
 
   const name = oob ? oob.name : draft!.name;
   const readOnly = Boolean(oob);
+  // WORKPLANE (Phase 8): three separate questions, resolved by the gateway rather than by
+  // role. `readOnly` only knows whether this agent is out-of-band, so it cannot answer any
+  // of them, and it is not asked to: a plain user must not reach the agent settings at
+  // all, Delete is administrator-only, and Upload to Cloud is permission-controlled.
+  //
+  // Until the gateway answers, `may*` is false. That is deliberate and it is the fail-closed
+  // direction: showing a Delete button and hiding it a moment later would mean the user
+  // confirms a destructive action and is refused afterwards.
+  const wpPerms = useAgentPermissions(id);
+  // No owner is passed, and that is deliberate rather than a gap. The console's harness
+  // types carry no owner field -- the gateway sends one, but nothing in this component's
+  // types declares it -- so any owner here would be a guess. A guessed owner would answer the
+  // permissions question about the WRONG record, which for a gate this strict means either
+  // hiding controls from someone entitled to them or showing them to someone who is not.
+  //
+  // Instead the gateway resolves the record itself from the id, which is the only answer
+  // that cannot be wrong about who owns what.
+  const wpMayOpenSettings = wpPerms.mayOpenSettings();
+  const wpMayDelete = wpPerms.mayDelete();
+  const wpMayUpload = wpPerms.mayUpload();
+  // WORKPLANE (Phase 8): the ROOM, not only its contents. Hiding Delete and Upload inside a
+  // settings page a plain user can still open would answer a different question from the one
+  // the owner asked ("a user is simply a USER, he shouldn't have access to the agent
+  // settings"), so the surface itself is gated and a person without it gets nothing to read
+  // and nothing to change.
+  //
+  // The refusal is a plain empty view rather than an explanation. An explanatory panel is a
+  // page that CONFIRMS the agent exists and that there are settings to it, which is the leak
+  // this project has already removed from the administration area once (see
+  // /admin/users and phase-8-permissions-ui.md).
+  const wpDeniedRoom = wpPerms.answered && !wpMayOpenSettings;
   const skills = draft?.skills || [];
   const ownSkills = skills.map((s, idx) => ({ s, idx })).filter(({ s }) => isOwnSkill(s));
   // Built-ins the harness has not replaced with one of its own. A built-in is implicit: the
@@ -253,6 +288,16 @@ export function HarnessSettings({ id, embedded = false, onNavigate }: {
   const degraded = stats.success != null && stats.success < 0.9 && stats.tasks7d >= 3;
   const p95 = p95Of(cards);
   const creditsPerTask = avgCreditsOf(cards);
+
+  // WORKPLANE (Phase 8): a person without `access_harness_settings` gets no settings surface
+  // at all. Empty, and saying nothing -- the same concealment the administration area uses.
+  //
+  // Deliberately NOT `!wpMayOpenSettings`: that would also fire during the fetch, so the
+  // page would flash empty and then fill in for someone who is allowed to see it. It waits
+  // for an answer, which is why `wpPerms.answered` is part of the condition.
+  if (wpDeniedRoom) {
+    return <section className={'view is-active' + (embedded ? ' is-embedded' : '')} id="view-harness" />;
+  }
 
   return (
     <section className={'view is-active' + (embedded ? ' is-embedded' : '')} id="view-harness">
@@ -627,7 +672,13 @@ export function HarnessSettings({ id, embedded = false, onNavigate }: {
             button still drives the form via the form attribute. */}
           {!readOnly && (
             <div className="settings-form-footer settings-footer-sticky">
-              <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>Delete Harness</button>
+              {wpMayDelete && (
+                // WORKPLANE (Phase 8): administrator-only removal. Hidden rather than
+                // disabled, and hidden BEFORE the gateway answers as well as after -- a
+                // disabled destructive button still invites the click and the confirmation
+                // dialog, which is a worse experience than the button not being there.
+                <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>Delete Harness</button>
+              )}
               <span className="settings-footer-spacer" />
               {dirty && (
                 <button className="button" type="button" disabled={busy} onClick={() => { setDraft(saved); setEnvRows(rowsOf(saved?.env)); }}>Discard Changes</button>
@@ -635,7 +686,11 @@ export function HarnessSettings({ id, embedded = false, onNavigate }: {
               {dirty ? (
                 <button className="button primary" type="submit" form="hs-form" disabled={busy}>{busy ? 'Saving…' : 'Save Changes'}</button>
               ) : (<>
-                {SELF_HOSTED && (
+                {SELF_HOSTED && wpMayUpload && (
+                  // WORKPLANE (Phase 8): sending an agent's configuration OFF this instance is a
+                  // capability of its own (`upload_to_cloud`), deliberately separate from
+                  // `publish` -- publishing exposes a view, this copies data to a third party.
+                  // Being able to run an agent is not consent to send it anywhere.
                   <button className="button" type="button" onClick={() => setUploading(true)}>
                     <iconify-icon icon="tabler:cloud-upload"></iconify-icon>Upload to Cloud</button>
                 )}

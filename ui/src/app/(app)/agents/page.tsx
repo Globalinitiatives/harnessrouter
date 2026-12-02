@@ -41,9 +41,9 @@ export default function AgentsPage() {
         <div>
           <h1 className="hr-doc-title">AGENTS.md</h1>
           <p className="hr-doc-sub">Drop this into your coding agent (Codex, Claude Code, Cursor, or another). It has the
-            agent get the HarnessRouter Skill, through its plugin manager or by loading the Skill files directly, and follow
+            agent get the Workplane Skill, through its plugin manager or by loading the Skill files directly, and follow
             it: the Skill carries the whole integration. The agent builds the feature into your product: your app&apos;s UI
-            and server routes at build time, a configured HarnessRouter agent for the end-user tasks at runtime, then tests
+            and server routes at build time, a configured Workplane agent for the end-user tasks at runtime, then tests
             the whole thing through your app. Start from <Link href="/quickstart">Quickstart</Link> for the four steps.</p>
         </div>
         <div className="hr-doc-actions">

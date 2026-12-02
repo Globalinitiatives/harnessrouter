@@ -19,6 +19,10 @@ import type { NextRequest } from 'next/server';
 import { Agent } from 'undici';
 import { LOCAL_MEMBER, LOCAL_ORG, SELF_HOSTED } from '@/lib/edition';
 import { AUTH_DISABLED, SESSION_COOKIE, sessionValid } from '@/lib/selfhost-auth';
+// WORKPLANE (Phase 3): sign the signed-in user for the gateway. Node-only, holds the
+// internal key — see the module for why the browser must never hold one.
+import { USER_HEADER, signedUserHeader } from '@/lib/workplane-sign';
+import { resolveWorkplaneUserId } from '@/lib/workplane-resolve';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 3700; // a synchronous turn may run for the gateway's full hour; this hop must outlast it
@@ -70,6 +74,22 @@ async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }
   if (selfhostTrusted) {
     headers['x-harness-org'] = LOCAL_ORG;
     headers['x-harness-member'] = LOCAL_MEMBER;
+    // WORKPLANE (Phase 3): the browser proved it holds the box's credential; this route proves
+    // WHICH Workplane user that is, by signing the id with the internal key. The gateway
+    // verifies it and applies the role + ownership rules — it never trusts the pinned
+    // LOCAL_MEMBER above for identity, only for addressing.
+    //
+    // No header is sent when the instance has no Workplane users configured, and that is not an
+    // error: the gateway keeps upstream's behaviour for a caller that claims no identity, which
+    // is exactly what Phase 3 must do while HR_WORKPLANE_USERS is off.
+    // WORKPLANE (Phase 3): pass the session cookie so a per-account sign-in resolves to THAT
+    // account rather than the box's single identity. The cookie's `who` claim is verified
+    // inside resolveWorkplaneUserId with the same constant-time compare the session itself
+    // uses, so this reads a signed identity and never a browser-supplied one. Absent a claim
+    // the box credential is used, which is exactly the pre-per-user behaviour.
+    const wpUser = await resolveWorkplaneUserId(req.cookies.get(SESSION_COOKIE)?.value);
+    const signed = await signedUserHeader(wpUser);
+    if (signed) headers[USER_HEADER] = signed;
   } else if (!SELF_HOSTED) {
     const org = req.headers.get('x-harness-org');
     if (org) headers['x-harness-org'] = org;

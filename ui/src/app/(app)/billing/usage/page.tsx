@@ -1,6 +1,6 @@
 'use client';
 
-// Billing / Usage, HarnessRouter consumption only (app=harnessrouter):
+// Billing / Usage, Workplane consumption only (app=harnessrouter):
 // range presets, spent total, stacked bars, pricing reference.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';

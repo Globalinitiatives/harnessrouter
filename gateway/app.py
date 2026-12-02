@@ -51,6 +51,17 @@ import plugs_plane           # the plugs surface: the vendor tools behind the ho
 import browser_plane         # the browser surface: a cloud browser over CDP behind the browser plug
 import sql_plane             # the read-only SQL data plane (gate, row cap, introspection)
 import control_store  # durable transactional control state (idempotency / lease / monotonic cancel)
+import workplane_identity as _wp_identity  # WORKPLANE: canonical member identity + visibility
+import workplane_authz as _wp_authz  # WORKPLANE: signed-in user + role/ownership gating (Phase 3)
+import workplane_users as _wp_users  # WORKPLANE: roles, permissions, and the Denied -> forbidden translation
+import workplane_projects  # WORKPLANE: Project (13/48) and the product activity trail (30)
+import workplane_grants as _wp_grants  # WORKPLANE: grants, permission groups and the capability catalog (Phase 8)
+import workplane_permission_routes as _wp_permission_routes  # WORKPLANE: the permission-assignment API (Phase 8)
+import workplane_templates  # WORKPLANE: A05 Templates package - versioned agent templates
+import workplane_knowledge  # WORKPLANE: A06 Knowledge package - knowledge sources and items
+import workplane_qos_basic  # WORKPLANE: A07 QoS package - Q0/Q1 operational monitoring
+import workplane_delegation  # WORKPLANE: A09 Delegation package - delegation requests, child missions
+import workplane_missions  # WORKPLANE: A01 Mission package - durable missions, tasks, MSC, commitments
 
 POOL_ENDPOINT = os.environ.get("POOL_MGMT_ENDPOINT", "").rstrip("/")
 VAULT_URL = os.environ.get("VAULT_URL", "").rstrip("/")
@@ -4039,6 +4050,46 @@ def uhp_error(status: int, code: str, message: str, param: str | None = None,
 
 
 
+async def _wp_gate_response(request: Request, rec: dict, permission: str) -> None:
+    """Gate a `/v1/responses/*` route on the PERSON who owns it, not just the org.
+
+    WORKPLANE (Phase 7). These four routes each fetched the response and compared `rec["_org"]` to
+    the caller's org, and stopped. On a self-host instance `HR_WORKPLANE_ORG` is one value for the
+    whole deployment, so every signed-in user shares it and the check passes for all of them: within
+    the org the routes were unauthenticated. Reading, deleting, listing and cancelling another
+    person's response are all reachable, which is the §58 leak verbatim.
+
+    The response record carries no person — only `_org` and `_session_id`. The session VERTEX carries
+    `member_id`, stamped at accept, so the owner is one hop away and there is nothing to invent.
+
+    404 rather than 403, matching the routes' existing convention: a probe by another user must not
+    be able to confirm the id exists. `wp_gate` raises its own 403 when it refuses, so translate
+    that here to keep the response indistinguishable from "no such id".
+
+    On an UNSTAMPED owner. `can` reads an empty owner as "shared", not as "refuse": view and run
+    return `is_owner or is_shared or not owner`, so a response whose session vertex predates member
+    stamping stays readable by any signed-in user. That is deliberate and matches `_wp_owner`, whose
+    whole purpose is that legacy records must not vanish when scoping is switched on. The cost is
+    that pre-stamping responses are shared org-wide; the benefit is that enabling Workplane never
+    hides a conversation somebody could previously open by id. Edit and delete already refuse on an
+    absent owner, so the mutable surface fails closed regardless.
+
+    The first draft of this docstring claimed the opposite — that an unresolvable session is refused
+    for non-administrators. A test asserting that failed, and the test was wrong: `_wp_owner` and
+    `can` both resolve "" to shared. The claim is recorded here because the failure is the useful
+    part: it is easy to believe fail-closed applies to reads when in fact it applies to writes.
+    """
+    sid = str(rec.get("_session_id") or "")
+    owner = ""
+    if sid:
+        v = await _vertex_get(sid)
+        owner = _wp_owner(v)
+    try:
+        wp_gate(request, permission, owner)
+    except HTTPException as exc:  # noqa: PERF203 - a gate is not a loop
+        raise uhp_error(404, "response_not_found", "No response with that id.", "response_id") from exc
+
+
 def validation_error_body(exc) -> dict:
     """A 422's body: where and why the request failed, never what it carried. FastAPI's default
     repeats each failing value under `input`, and for a missing top-level field that value is the
@@ -4166,6 +4217,13 @@ async def version() -> dict:
     return {"build": HR_BUILD_SHA}
 
 
+# `module=__import__(__name__)` rather than `module=app`: the register() call needs
+# the gateway MODULE to resolve a record's owner, and the FastAPI instance it is
+# given does not carry that helper. Passing `app` here type-checks and then fails
+# every owner lookup, which reads as "every agent is unassigned".
+_wp_permission_routes.register(app, module=__import__(__name__), error=uhp_error)  # WORKPLANE: attach the permission routes (Phase 8)
+
+
 
 
 # ── Traces read API (the Traces app reads from ABS; per-org prefix + inverted-ts = O(page)) ──
@@ -4188,11 +4246,13 @@ async def list_traces(request: Request, org: str, limit: int = 20, cursor: str =
     if (p.get("org") or "") != org:
         raise HTTPException(403, "trace access is limited to your organization")
     return await _session_cards(org, limit, cursor, member, harness,
-                                workspace=workspace, ws_default=bool(workspace_default))
+                                workspace=workspace, ws_default=bool(workspace_default),
+                                request=request)
 
 
 async def _session_cards(org: str, limit: int, cursor: str, member: str, harness: str,
-                         workspace: str = "", ws_default: bool = False) -> dict:
+                         workspace: str = "", ws_default: bool = False,
+                         request: Request | None = None) -> dict:
     # Pick the NARROWEST index prefix the filter allows, so the LIST returns exactly that slice —
     # newest-first, `limit` per page, with a real continuation cursor. No org-wide scan, no in-memory
     # post-filter: `limit=k` yields k for the slice (not k mixed across the org whittled to a few), and
@@ -4265,6 +4325,24 @@ async def _session_cards(org: str, limit: int, cursor: str, member: str, harness
         return {k: m.get(k) for k in _TRACE_CARD_FIELDS}
 
     cards = [c for c in await asyncio.gather(*[_card(it) for it in lst.get("items", [])]) if c]
+    if request is not None:
+        # WORKPLANE: the by-id read is gated by `_owned_session`; this list is not, because "which
+        # member" is a filter the CALLER passes in rather than one the gateway applies. GET
+        # /v1/sessions therefore returned every conversation in the org -- `title` and
+        # `user_prompt` included -- to any signed-in user, while GET /v1/sessions/{sid} on one of
+        # those same cards answered 403. Two halves of one feature, opposite answers about one
+        # record.
+        #
+        # The filter lives HERE rather than at each caller so `/v1/traces` and `/v1/sessions`
+        # cannot drift apart again: they serve the same store and must answer the same question.
+        # `_wp_filter_rows` is the predicate the by-id gate uses, so ownership, group expansion,
+        # deny-last-wins and the unassigned rule apply without being restated here.
+        #
+        # `request` is optional so the helper's existing direct callers -- and upstream's own tests
+        # for card caching and orphan removal -- keep working unchanged. A direct call has no caller
+        # to filter for, which is the same situation as Workplane being off: the list is served
+        # as-is. Both HTTP routes DO pass it.
+        _wp_filter_rows(request, cards, "member_id", "session")
     return {"sessions": cards, "cursor": lst.get("cursor") or ""}
 
 
@@ -4347,7 +4425,8 @@ async def list_sessions(request: Request, limit: int = 20, cursor: str = "",
     # sees only its workspace's sessions; unscoped principals keep the whole-org view.
     return await _session_cards(org, limit, cursor, member, harness,
                                 workspace=str(p.get("workspace") or ""),
-                                ws_default=bool(p.get("workspace_default")))
+                                ws_default=bool(p.get("workspace_default")),
+                                request=request)
 
 
 async def _owned_session(request: Request, sid: str) -> tuple[str, dict]:
@@ -4359,6 +4438,11 @@ async def _owned_session(request: Request, sid: str) -> tuple[str, dict]:
     c = p.get("calibration")
     if c and str(v.get("harness_id") or "") != str(c.get("inner") or ""):
         raise uhp_error(404, "session_not_found", "No session with that id.", "session_id")   # not its harness's
+    # WORKPLANE: this is THE chokepoint for sessions — detail, patch, cancel, delete, browser
+    # control, events and file routes all pass through it, so gating here covers the whole
+    # surface at once. Owner first: reading someone's conversation is the §58 leak, and every
+    # stronger action below is reached through this same record.
+    wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v))
     return org, v
 
 
@@ -4641,6 +4725,10 @@ async def delete_trace(sid: str, request: Request) -> dict:
     v = await _vertex_get(sid)
     if not v or str(v.get("tenant") or "") != org:
         raise uhp_error(404, "session_not_found", "No session with that id.", "session_id")
+    # WORKPLANE: this route resolves the session itself instead of calling _owned_session (it also
+    # accepts an already-tombstoned session, which _owned_session refuses), so it needs its own
+    # gate. Deleting a session destroys its transcript and its workspace — §29's strongest case.
+    wp_gate(request, _wp_users.PERM_DELETE, _wp_owner(v))
     # A tombstoned session may be deleted again. A card of it can outlive the first delete (a
     # follow-up that reached the tombstone rewrote the card as "?", 2026-09-07), and this button
     # is the only way a person has to remove it; refusing the second delete with 404 left the
@@ -4763,6 +4851,13 @@ async def _require_integrations_admin(request: Request) -> dict:
         return p
     if (p.get("org") or "") not in _INTEGRATIONS_ADMIN_ORGS:
         raise HTTPException(403, "not available for this organization")
+    # WORKPLANE: §32's administrative surface is restricted by ROLE, not only by org. The upstream
+    # check above passes for every member of an allow-listed org; on a multi-user instance that
+    # would let any user rewire the instance's provider keys (Contract 32/57).
+    if _wp_authz.enabled():
+        user = wp_user(request)
+        if user is None or not _wp_users.can_administer(user):
+            raise HTTPException(403, "administrator access is required")
     return p
 
 
@@ -7795,6 +7890,346 @@ async def _owned_org(request: Request, org: str) -> dict:
     return p
 
 
+# ── WORKPLANE: user-aware authorization (Phase 3; Contract 25/27/29/57/58) ─────────
+# Upstream authorizes by ORG: a caller in the org may read and write anything in it. That is
+# right for an instance-oriented CE box with one member and wrong for a multi-user Workplane (58:
+# the existing instance-oriented behaviour must not be blindly exposed). This gate adds the second
+# axis — WHO — without removing the first.
+#
+# Three things it deliberately does NOT do:
+#   * change HR_IDENTITY_MODE, which also governs the hosted deployment;
+#   * alter any upstream route signature, response shape or status;
+#   * gate API keys or service calls (the engine executor, cloud upload, sweeps). Those are
+#     credentials an operator minted, not people (15), and they keep upstream's exact behaviour.
+#
+# With HR_WORKPLANE_USERS unset (the default) wp_gate is a no-op, so every route behaves
+# precisely as it did before Phase 3 and the phase is revertible by removing one env var.
+def _wp_owner(v: dict | None) -> str:
+    """The member a stored resource belongs to, in whatever spelling it was stamped.
+
+    Harnesses and environments record `member`; sessions record `member_id`. Both spellings reach
+    here because the same product concept — a thing a person made — is stamped two ways upstream,
+    and a gate that understood only one would read every other resource as unowned, which
+    workplane_users treats as a refusal. An unstamped record is "" = shared, not unowned: records
+    written before members were recorded must not vanish because scoping was switched on.
+    """
+    if not v:
+        return ""
+    return str(v.get("member_id") or v.get("member") or "")
+
+
+def wp_gate(request: Request, permission: str, owner: str = "", kind: str | None = None,
+            resource_id: str | None = None, shared: bool = False) -> None:
+    """Raise the protocol's 403 unless this request's signed-in user may proceed.
+
+    `owner` is the member the target belongs to, or "" when unknown or shared. Passing "" for
+    edit/delete denies a non-administrator, because workplane_users.can refuses an edit whose
+    ownership was never established — refusing on absent information is the §57-safe direction.
+
+    `kind` and `resource_id` name the GRANT NAMESPACE and the record, so an assignment made on
+    /admin/permissions is consulted for the exact record being opened. They default to None,
+    which is correct for instance-scoped permissions and for callers that genuinely do not know
+    which record they are acting on: an unknown target consults instance grants and ownership
+    then decides.
+
+    They exist because until now the gate could not name a resource at all, so no grant made
+    through the assignment page could ever be consulted on a real route — the permission API
+    could see the grant and the resource it was meant to open stayed shut. Every harness call
+    site therefore passes ("harness", hid) and must keep passing the SAME pair, because the
+    by-id read and the list are required to resolve one grant (see _wp_filter_rows).
+
+    None of this changes upstream's answer on its own: with no grant store configured, or with
+    Workplane off, the role-table result is exactly what it was.
+    """
+    if not _wp_authz.enabled():
+        return
+    try:
+        _wp_authz.require(request, permission, resource_owner=owner, shared=shared,
+                          kind=kind, resource_id=resource_id)
+    except _wp_authz.Denied as denied:
+        # Translated here rather than raised as a framework default, so the refusal keeps the
+        # protocol's own vocabulary — the same shape as every other refusal in this file.
+        raise uhp_error(denied.status, denied.code, denied.message, "permission")
+
+def wp_gate_delete(request: Request, owner: str, resource_id: str) -> None:
+    """Agent deletion, which the owner asked to be ADMINISTRATOR-ONLY.
+
+    Two different rules meet here and the difference is the point:
+
+      * `delete`      — may this person delete an agent they OWN?
+      * `delete_any`  — may this person delete an agent somebody ELSE owns?
+
+    Ownership alone answers the first, and it did: `workplane_users.can` refuses `delete`
+    on anything the caller does not own, so nobody could delete another person's agent. What
+    it could not express was the owner's actual instruction, "agent delete should be
+    administrator only" -- which is stronger, because an agent with NO OWNER is deleteable by
+    its apparent owner under the first rule and deleteable by anyone under a "shared"
+    reading of the second. The owner's answer to "who may remove an agent from this
+    instance" is the operator, so that is what is required here.
+
+    An explicit `delete_any` grant is still honoured, because the capability catalog is the
+    product's answer to "what may be granted" and inventing a second path that ignores it
+    would make the catalog a lie. Administrators pass via §32 and are not asked twice.
+
+    Refusal is a 403 with the protocol's own wording. It is NOT concealed as a 404: the
+    caller has the id and already knows the agent exists, so hiding that teaches them
+    nothing and makes a permissions problem look like a missing record.
+    """
+    if not _wp_authz.enabled():
+        return
+    user = wp_user(request)
+    if user is None:
+        # Not a person: a service call or an operator-minted API key, which §15 leaves
+        # with upstream's behaviour and which `wp_gate` already handled above it.
+        return
+    if _wp_users.can_administer(user):
+        return
+    if _wp_grants.may_delete_any_agent(user):
+        return
+    raise uhp_error(403, "forbidden",
+                    "Only an administrator may delete an agent on this instance.",
+                    "permission")
+
+async def _wp_record_owner(kind: str, resource_id: str) -> str:
+    """The member recorded as owning one record, or "" when none is.
+
+    Exists so the permission API can resolve a record's owner by id without the CONSOLE
+    having to know it: the console's harness types carry no owner field, so a console that
+    supplied one would be guessing, and a guess answered as "nobody owns this" turns an
+    owned agent into an unassigned one -- which under this phase's visibility rule hides it
+    from the very person who owns it.
+
+    Only the harness namespace is resolvable, because that is the only one whose records
+    carry an owner the product cares about. An unknown kind or an unreachable store answers
+    "" rather than raising: "" means unassigned, which is the conservative direction, and this
+    is called while rendering a page that can render perfectly well with nothing to show.
+    """
+    if kind != "harness" or not resource_id:
+        return ""
+    try:
+        v = await _vertex_get(resource_id)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not v or str(v.get("deleted") or "0") == "1":
+        return ""
+    return _wp_owner(v)
+
+
+def wp_user(request: Request):
+    """The signed-in Workplane user, or None. For logging and user-shaped responses."""
+    return _wp_authz.user_for_request(request)
+
+
+def _wp_filter_rows(request: Request, rows: list[dict], owner_field: str = "member",
+                     kind: str = "harness") -> None:
+    """Filter `rows` IN PLACE to those this request's user may view.
+
+    It calls workplane_grants.can — the same function the by-id gate calls — because two
+    predicates that look alike are two answers, and a list that disagrees with its own read
+    path is exactly the accidental cross-user visibility §58 forbids.
+
+    The first draft narrowed the list with workplane_identity.member_visible instead, which is
+    inert unless HR_MEMBER_SCOPE is separately set to "enforce". The list therefore filtered
+    nothing while the by-id read refused: the two surfaces answered opposite questions about
+    the same record, and the gate suite caught it only because it asserted both.
+
+    The second draft called workplane_users.can DIRECTLY. That is the OWNERSHIP predicate, not
+    the POLICY predicate: it still reads "no owner" as "shared with the org", so an ordinary
+    user's list went on showing every unassigned agent even though opening one by id was
+    refused. The list and the read have to be the same RULE, not merely the same intent, so
+    this goes through workplane_grants.can.
+
+    `kind` is the grant namespace these rows live in. It is a parameter rather than a
+    hardcoded "harness" because the environment list reuses this helper: a hardcoded kind
+    would look an Environment row's grants up in the harness namespace, so an agent grant
+    could open an environment and vice versa. Two record types sharing a helper must still
+    name their own namespace.
+
+    A caller that is not a person is left alone — service calls and API keys keep upstream's
+    org-wide list, because §15 is about users.
+    """
+    if not _wp_authz.enabled():
+        return
+    user = wp_user(request)
+    if user is None:
+        # "No verified user" has TWO causes and they must not share an answer.
+        #
+        # A caller that sent NO `x-workplane-user` is a service call, an API key, or a plain BFF
+        # request: §15 leaves those with upstream's org-wide behaviour, and the engine executor
+        # depends on it. A caller that sent one which did NOT verify is a liar -- a forged
+        # signature, or an account that no longer exists or was disabled.
+        #
+        # The first draft returned the rows unfiltered in both cases. That is what `can()` refuses
+        # already, and refusing it in the gate while serving it in the list is a split answer: one
+        # request names every agent on the instance, while the write paths 403 the same caller
+        # only after they have chosen a target. `can()` draws this distinction in three lines;
+        # this now asks it rather than re-deciding, so there is one rule and not two.
+        if (request.headers.get(_wp_authz.USER_HEADER) or "").strip():
+            rows[:] = []
+        return
+    # `resource_id` is the row's own id. It is not optional: without it every grant lookup
+    # falls back to the instance scope, so a per-agent assignment would open the agent on the
+    # by-id route and still leave it absent from the list -- the same split answer, one level
+    # down. `id` is the field _harness_out emits for a harness and the raw vertex key for an
+    # environment, which is why both names are accepted.
+    rows[:] = [r for r in rows
+               if _wp_grants.can(user, _wp_users.PERM_VIEW,
+                                 kind=kind,
+                                 resource_id=str(r.get("id") or r.get("hid") or ""),
+                                 resource_owner=str(r.get(owner_field) or ""))]
+
+
+
+# ── WORKPLANE: user administration (Phase 3; Contract 29/56) ─────────────────────────────
+# Creating, re-roling and disabling accounts. Deliberately on the GATEWAY, not on the console's
+# Node route, for one reason: the password hashing. workplane_users owns it, so a second
+# implementation in the UI would be two answers to "how is a Workplane password stored", and the
+# two would drift. The console's /api/selfhost/users route READS the store; it never writes it.
+#
+# Every route re-resolves the caller from the request and requires an administrator. The check is
+# here rather than in the console because this is the surface a browser reaches directly, and
+# hiding the page is not a check (57).
+class WorkplaneUserBody(BaseModel):
+    id: str
+    password: str = ""
+    role: str | None = None
+    display_name: str = ""
+
+
+# Sign-in for a Workplane account. Deliberately NOT under /v1/admin: this is the credential
+# check the console's own /api/selfhost/login calls, so it must be reachable without an
+# administrator — otherwise the first person to sign in could never be an administrator, and an
+# instance could not be set up at all.
+#
+# It lives here, on the gateway, for one reason: scrypt. workplane_users owns password hashing, and
+# a second verifier in the console's Node code would be a second answer to "what makes a Workplane
+# password valid". The console sends the credentials; it never checks them itself.
+#
+# §24's "do not build a second authentication mechanism" is satisfied by REUSING upstream's session
+# cookie and its login form: only the credential check is new, and only the user claim inside the
+# already-signed cookie.
+class WorkplaneLoginBody(BaseModel):
+    id: str
+    password: str
+
+
+@app.post("/v1/auth/workplane")
+async def workplane_authenticate(body: WorkplaneLoginBody) -> dict:
+    """Check a Workplane account's credentials. 200 with the identity, or 401.
+
+    Only ever returns who signed in — no salt, no hash, no role table. The caller needs the id to
+    put in the signed session claim; everything else about the account is already behind the
+    administrator routes.
+
+    The failure is uniform (401, no detail) for an unknown id, a wrong password and a disabled
+    account, because distinguishing them only helps someone who does not already know the answer.
+    UserStore.authenticate() also hashes on the unknown-id path so the response time does not
+    enumerate accounts.
+    """
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Workplane users are not enabled on this instance.")
+    user = _wp_users.UserStore().authenticate(body.id, body.password)
+    if user is None:
+        raise uhp_error(401, "invalid_credentials", "Incorrect Workplane user or password.",
+                        "credentials")
+    return {"user": {"id": user.id, "display_name": user.display_name, "role": user.role}}
+
+
+class WorkplaneUserPatch(BaseModel):
+    password: str | None = None
+    role: str | None = None
+    disabled: bool | None = None
+
+
+def _wp_require_admin(request: Request):
+    """Assert the caller is a SIGNED-IN administrator, or raise. Returns that user.
+
+    This does NOT use wp_authz.can, and that difference is the whole point. can() answers the
+    resource question "may this caller act on this record?", and deliberately returns True for a
+    caller that claims no identity — service calls and API keys keep upstream's behaviour (§15).
+    Administration is not a resource operation: there is no record to own and no service that
+    needs to mint accounts. So the requirement here is a RESOLVED, ADMIN user, and the first
+    version that reused can() handed the whole user directory to any API key on the instance.
+
+    A signed-in non-administrator and an anonymous caller get the same 403: an admin route that
+    distinguishes them tells a stranger the feature exists here.
+    """
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Workplane users are not enabled on this instance.")
+    user = _wp_authz.user_for_request(request)
+    if user is None or not _wp_users.can_administer(user):
+        raise uhp_error(403, "forbidden", "Only an administrator may manage users.", "permission")
+    return user
+
+
+@app.get("/v1/admin/users")
+async def workplane_list_users(request: Request) -> dict:
+    _wp_require_admin(request)
+    # `roles` ships with the list on purpose. The console renders role pickers, and while each
+    # side named the roles independently they drifted: the UI offered "admin" while ROLE_ADMIN
+    # is "administrator", so the picker produced a value set_role rejects with `unknown role`,
+    # and an incoming "administrator" was silently rewritten to "user" — which hid the admin
+    # nav from the only person entitled to it. The server states its own vocabulary, so the
+    # picker can only offer what the store accepts.
+    return {
+        "users": [u.to_json() for u in _wp_users.UserStore().list_users()],
+        "roles": list(_wp_users.ROLES),
+    }
+
+
+@app.post("/v1/admin/users")
+async def workplane_create_user(body: WorkplaneUserBody, request: Request) -> dict:
+    _wp_require_admin(request)
+    store = _wp_users.UserStore()
+    user, why = store.create(body.id, body.password, body.role or _wp_users.DEFAULT_ROLE,
+                              display_name=body.display_name)
+    if user is None:
+        # "already exists" and "bad id" are both 422 with the store's own wording. The store
+        # distinguishes them in prose rather than in codes, and inventing a code per sentence
+        # here would be a taxonomy nothing else agrees with.
+        raise uhp_error(422, "invalid_user", why or "the user could not be created", "id")
+    return {"user": user.to_json()}
+
+
+@app.patch("/v1/admin/users/{uid}")
+async def workplane_patch_user(uid: str, body: WorkplaneUserPatch, request: Request) -> dict:
+    _wp_require_admin(request)
+    store = _wp_users.UserStore()
+    target = _wp_users.canonical_user_id(uid)
+    # Role first, then enabled, then password: demoting a disabled admin is refused by
+    # set_role's own last-admin guard, and doing it first keeps that refusal from being
+    # side-stepped by a later field in the same request.
+    if body.role is not None:
+        ok, why = store.set_role(target, body.role)
+        if not ok:
+            raise uhp_error(422, "invalid_role", why, "role")
+    if body.disabled is not None:
+        ok, why = store.set_disabled(target, body.disabled)
+        if not ok:
+            raise uhp_error(422, "cannot_disable", why, "disabled")
+    if body.password is not None:
+        ok, why = store.set_password(target, body.password)
+        if not ok:
+            raise uhp_error(422, "cannot_set_password", why, "password")
+    updated = store.get(target)
+    if updated is None:
+        raise uhp_error(404, "user_not_found", "No user with that id.", "uid")
+    return {"user": updated.to_json()}
+
+
+@app.delete("/v1/admin/users/{uid}")
+async def workplane_delete_user(uid: str, request: Request) -> dict:
+    _wp_require_admin(request)
+    store = _wp_users.UserStore()
+    target = _wp_users.canonical_user_id(uid)
+    ok, why = store.delete(target)
+    if not ok:
+        # 404 for "no such user", 409 for "refused" — the store's own wording distinguishes them
+        # only as prose, so the caller sees which happened in the message either way.
+        raise uhp_error(404, "user_not_found", why or "No user with that id.", "uid")
+    return {"id": target, "deleted": True}
+
+
 @app.get("/internal/storage-usage", dependencies=[Depends(_internal_only)])
 async def storage_usage() -> dict:
     """Total durable workspace bytes per org, for the daily storage.gb_day billing sweep.
@@ -8591,6 +9026,7 @@ async def get_response(response_id: str, request: Request):
     # so a cross-org id probe can't confirm existence. Legacy records with no _org stay readable.
     if str(rec.get("_org") or principal.get("org", "")) != principal.get("org", ""):
         raise uhp_error(404, "response_not_found", "No response with that id.", "response_id")
+    await _wp_gate_response(request, rec, _wp_users.PERM_VIEW)   # WORKPLANE: the person, not just the org
     # Durable settler for async/background polling: never leave a poller stuck at 'running' if the
     # owning turn actually finished/died (reconciled from the session vertex + trace).
     rec = await _reconcile_response(response_id, rec)
@@ -8713,6 +9149,7 @@ async def delete_response(response_id: str, request: Request):
     # 403) so a cross-org id probe can't confirm existence. Legacy records with no _org stay owned.
     if str(rec.get("_org") or principal.get("org", "")) != principal.get("org", ""):
         raise uhp_error(404, "response_not_found", "No response with that id.", "response_id")
+    await _wp_gate_response(request, rec, _wp_users.PERM_VIEW)   # WORKPLANE: the person, not just the org
     rec["_deleted"] = True
     try:
         _resp_cache_forget(response_id)
@@ -8987,6 +9424,7 @@ async def list_input_items(response_id: str, request: Request, limit: int = 20, 
         raise uhp_error(404, "response_not_found", "No response with that id.", "response_id")
     if str(rec.get("_org") or principal.get("org", "")) != principal.get("org", ""):
         raise uhp_error(404, "response_not_found", "No response with that id.", "response_id")   # LIVE-B: object-level ownership
+    await _wp_gate_response(request, rec, _wp_users.PERM_VIEW)   # WORKPLANE: the person, not just the org
     data = list(rec.get("_input") or [])
     if order == "desc":
         data.reverse()
@@ -9009,6 +9447,7 @@ async def cancel_response(response_id: str, request: Request):
     # so a cross-org probe can't even confirm the id exists.
     if str(rec.get("_org") or "") != org:
         raise uhp_error(404, "response_not_found", "No response with that id.", "response_id")
+    await _wp_gate_response(request, rec, _wp_users.PERM_RUN)   # WORKPLANE: cancelling is a mutation
     sid = str(rec.get("_session_id") or "")
     # PRIMARY (safe, cross-replica): a durable per-RESPONSE monotonic terminal latch. The turn's
     # own loop checks resp_is_cancelled(its resp_id) at every stage and self-terminates within
@@ -9814,6 +10253,12 @@ class KeyBody(BaseModel):
 @app.post("/v1/orgs/{org}/keys")
 async def mint_key(org: str, body: KeyBody, request: Request) -> dict:
     await _owned_org(request, org)
+    # WORKPLANE: Phase 5 close of audit item 13 (RESTRICT). _owned_org answers WHICH org
+    # this caller belongs to and nothing about who they are, so on a single-org self-host
+    # box it passes for every signed-in user. An API key is a durable credential that
+    # outlives a session, so minting one is administrator-only here rather than owner-scoped:
+    # a plain user must not be able to create a credential that keeps working after they are disabled or removed. No-op while HR_WORKPLANE_USERS is off, which preserves upstream behaviour.
+    _wp_require_admin(request)
     tok = "sk-hr-" + uuid.uuid4().hex + uuid.uuid4().hex
     h = _hash_key(tok)
     # Graph FIRST and it must succeed (raise_on_fail): the graph is the source of truth + the
@@ -9842,6 +10287,12 @@ async def mint_key(org: str, body: KeyBody, request: Request) -> dict:
 @app.get("/v1/orgs/{org}/keys")
 async def list_keys(org: str, request: Request) -> dict:
     await _owned_org(request, org)
+    # WORKPLANE: Phase 5 close of audit item 13 (RESTRICT). _owned_org answers WHICH org
+    # this caller belongs to and nothing about who they are, so on a single-org self-host
+    # box it passes for every signed-in user. An API key is a durable credential that
+    # outlives a session, so listing them is administrator-only here rather than owner-scoped:
+    # the key list is a map of every credential on the instance, including the tail that identifies each one. No-op while HR_WORKPLANE_USERS is off, which preserves upstream behaviour.
+    _wp_require_admin(request)
     try:
         rows = await BACKING.graph.find("HarnessApiKey", {"org": org})
     except Exception:  # noqa: BLE001
@@ -9856,6 +10307,12 @@ async def list_keys(org: str, request: Request) -> dict:
 @app.delete("/v1/orgs/{org}/keys/{kid}")
 async def revoke_key(org: str, kid: str, request: Request) -> dict:
     await _owned_org(request, org)
+    # WORKPLANE: Phase 5 close of audit item 13 (RESTRICT). _owned_org answers WHICH org
+    # this caller belongs to and nothing about who they are, so on a single-org self-host
+    # box it passes for every signed-in user. An API key is a durable credential that
+    # outlives a session, so revoking one is administrator-only here rather than owner-scoped:
+    # without this, revoking another user's key is a denial-of-service, and minting a replacement is not bounded by any role. No-op while HR_WORKPLANE_USERS is off, which preserves upstream behaviour.
+    _wp_require_admin(request)
     # V1C02-005: the key must belong to THIS org — otherwise a caller could revoke another org's
     # key by id. Verify org ownership on the vertex before writing the tombstone.
     kv = await _vertex_get(kid)
@@ -10669,6 +11126,13 @@ async def get_harness_server(hid: str, sid: str, request: Request) -> dict:
     """
     org, _ = await _pub_org_member(request)
     v = await _harness_for_route(hid, org)
+    # WORKPLANE (Phase 7, second pass): the bound-server list for a harness: engine, connection state and what each server is
+    # attached to, for every server that agent holds.
+    # _harness_for_route binds org and deleted-state and nothing about WHO is asking, so on a
+    # single-org self-host box every signed-in user passed. No-op while HR_WORKPLANE_USERS=0, and
+    # a service caller (internal key, no user claim) is still served, so agent execution is
+    # unaffected.
+    wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v), kind="harness", resource_id=hid)
     # WHICH server this is comes from the record, not from a field on the entry and not from the
     # route. One route, because "the server describing itself" is one question — and the entry has
     # nothing on it to branch on, which is the property this whole shape exists to keep.
@@ -10711,6 +11175,13 @@ async def run_server_query(hid: str, sid: str, body: SqlQueryBody, request: Requ
     """Run one SELECT — what refreshing a dashboard panel does."""
     org, _ = await _pub_org_member(request)
     v = await _harness_for_route(hid, org)
+    # WORKPLANE (Phase 7, second pass): this is the console's data view. Reading another account's agent rows is the isolation
+    # failure §58 exists to prevent, and the org binding is satisfied by anyone in the org.
+    # _harness_for_route binds org and deleted-state and nothing about WHO is asking, so on a
+    # single-org self-host box every signed-in user passed. No-op while HR_WORKPLANE_USERS=0, and
+    # a service caller (internal key, no user claim) is still served, so agent execution is
+    # unaffected.
+    wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v), kind="harness", resource_id=hid)
     _entry, rec = await _hosted_resolve("database", hid, org, _mcp_list(v), entry_id=sid)
     want = int(body.max_rows or sql_plane.DEFAULT_MAX_ROWS)
     max_rows = max(1, min(want, sql_plane.DEFAULT_MAX_ROWS))
@@ -10726,6 +11197,13 @@ async def get_server_schema(hid: str, sid: str, request: Request) -> dict:
     the person left sample rows on. `sampled` in the response says which they got."""
     org, _ = await _pub_org_member(request)
     v = await _harness_for_route(hid, org)
+    # WORKPLANE (Phase 7, second pass): the connected database's tables, columns and sample rows. Sample rows are user data, so
+    # this reads another account's records rather than metadata about the harness.
+    # _harness_for_route binds org and deleted-state and nothing about WHO is asking, so on a
+    # single-org self-host box every signed-in user passed. No-op while HR_WORKPLANE_USERS=0, and
+    # a service caller (internal key, no user claim) is still served, so agent execution is
+    # unaffected.
+    wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v), kind="harness", resource_id=hid)
     _entry, rec = await _hosted_resolve("database", hid, org, _mcp_list(v), entry_id=sid)
     try:
         return await sql_plane.introspect(rec["engine"], rec["dsn"],
@@ -14268,6 +14746,13 @@ async def attach_plugs(hid: str, body: PlugsBody, request: Request) -> dict:
     replaces the list of plugs and tools and rewrites nothing else."""
     org, _ = await _pub_org_member(request)
     v = await _harness_for_route(hid, org)
+    # WORKPLANE (Phase 7, second pass): attaching a plug grants this harness a capability — a GitHub token, a browser, an inbox — so
+    # it is an edit of the harness, not a read of it.
+    # _harness_for_route binds org and deleted-state and nothing about WHO is asking, so on a
+    # single-org self-host box every signed-in user passed. No-op while HR_WORKPLANE_USERS=0, and
+    # a service caller (internal key, no user claim) is still served, so agent execution is
+    # unaffected.
+    wp_gate(request, _wp_users.PERM_EDIT, _wp_owner(v), kind="harness", resource_id=hid)
     plugs = _plugs_types_ok(body.plugs)
     await _plugs_attach(org, hid, v, plugs, _plugs_tools_ok(body.tools, plugs))
     entry, rec = await _hosted_resolve(_PLUGS_SERVER, hid, org, _mcp_list(await _vertex_get(hid) or v),
@@ -14281,6 +14766,13 @@ async def detach_plugs(hid: str, request: Request) -> dict:
     connected to the workspace for every other harness."""
     org, _ = await _pub_org_member(request)
     v = await _harness_for_route(hid, org)
+    # WORKPLANE (Phase 7, second pass): detaching is a denial of service against someone else's agent: the tools its turns depend
+    # on stop resolving, and the owner sees failures they cannot explain.
+    # _harness_for_route binds org and deleted-state and nothing about WHO is asking, so on a
+    # single-org self-host box every signed-in user passed. No-op while HR_WORKPLANE_USERS=0, and
+    # a service caller (internal key, no user claim) is still served, so agent execution is
+    # unaffected.
+    wp_gate(request, _wp_users.PERM_EDIT, _wp_owner(v), kind="harness", resource_id=hid)
     cur = _mcp_list(v)
     after = [e for e in cur if str(e.get("id") or "") != _PLUGS_ENTRY["id"]]
     if len(after) == len(cur):
@@ -15805,6 +16297,9 @@ async def _owned_environment(request: Request, env_id: str) -> tuple[dict, dict]
     ws = str(p.get("workspace") or "")
     if ws and not _workspace_keep(str(v.get("workspace") or ""), ws, bool(p.get("workspace_default"))):
         raise uhp_error(404, "environment_not_found", "No environment with that id.", "environment_id")
+    # WORKPLANE: same chokepoint idea as _owned_session. An environment's files are its mount
+    # path, so reading one crosses §58's "files" line, and update/delete cross it twice.
+    wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v))
     return p, v
 
 
@@ -15845,6 +16340,9 @@ async def list_environments(request: Request) -> dict:
     ws = str(p.get("workspace") or "")
     if ws:
         rows = [r for r in rows if _workspace_keep(str(r.get("workspace") or ""), ws, bool(p.get("workspace_default")))]
+    # WORKPLANE: same list-level narrowing as the harness list, and for the same reason — a
+    # row listed here is a resource whose files the caller will be refused at.
+    _wp_filter_rows(request, rows, "member", "environment")
     # A build finishes in the runner; a record that says "building" is brought up to date here so
     # the list never shows a spinner over a layer that is ready.
     rows = [await _environment_refresh(r) if str(r.get("status") or "") == "building" else r for r in rows]
@@ -16649,6 +17147,12 @@ async def list_harnesses(org: str, request: Request,
              if str(r.get("deleted")) not in ("1", "true", "True")]
     if workspace:
         items = [i for i in items if _workspace_keep(i.get("workspace") or "", workspace, bool(workspace_default))]
+    # WORKPLANE: narrow the LIST by the same rule the by-id gate uses, not by a second
+    # predicate that can disagree with it. A list that returned every agent in the org while
+    # by-id refused would tell the user what exists and then fail them on click (58), which
+    # is worse than either answer alone. Callers that are not people (service calls, API
+    # keys) keep upstream's org-wide list — see wp_authz.can.
+    _wp_filter_rows(request, items, "member")
     items.sort(key=lambda x: x["createdAt"], reverse=True)
     return {"harnesses": items}
 
@@ -16659,6 +17163,9 @@ async def get_harness(org: str, hid: str, request: Request) -> dict:
     v = await _vertex_get(hid)
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    # WORKPLANE: a by-id read that org alone would authorize is the §58 hole — the id is
+    # guessable-in-principle and enumerable in practice, so ownership is checked here as well.
+    wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v), kind="harness", resource_id=hid)
     return _harness_out(await _mcp_migrate(org, hid, v))
 
 
@@ -16727,6 +17234,9 @@ async def update_harness(org: str, hid: str, body: HarnessBody, request: Request
     cur = await _vertex_get(hid)
     if not cur or str(cur.get("org") or "") != org or str(cur.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    # WORKPLANE: org says WHICH tenant; this says WHO may rewrite it. Without it any member of
+    # the org could edit every agent in it (58).
+    wp_gate(request, _wp_users.PERM_EDIT, _wp_owner(cur), kind="harness", resource_id=hid)
     cur = await _mcp_migrate(org, hid, cur)
     # Harnesses §5.2: id, base and createdAt are immutable. A body naming a different base is
     # refused rather than applied, because applying it would change the behaviour of every
@@ -16757,6 +17267,12 @@ async def delete_harness(org: str, hid: str, request: Request) -> dict:
     cur = await _vertex_get(hid)
     if not cur or str(cur.get("org") or "") != org:
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    # WORKPLANE: deletion is the strongest action in §29's list, so it carries the strictest
+    # check: ownership, not just visibility.
+    wp_gate(request, _wp_users.PERM_DELETE, _wp_owner(cur), kind="harness", resource_id=hid)
+    # WORKPLANE: ownership above is necessary but not sufficient -- see wp_gate_delete for why
+    # "an agent is deletable by its owner" is not the rule the owner asked for.
+    wp_gate_delete(request, _wp_owner(cur), hid)
     cur = await _mcp_migrate(org, hid, cur)
     await _vg_upsert("Harness", hid, {"deleted": "1"})
     # a deleted agent must not still be holding a database password, and must not still be
@@ -16806,7 +17322,13 @@ async def _workspace_rows(org: str) -> list[dict]:
 @app.get("/v1/hr/workspaces")
 async def workspaces_list(request: Request) -> dict:
     org, member = await _pub_org_member(request)
+    # WORKPLANE: Phase 4 finding — the workspace routes were org-scoped and UNGATED, so under
+    # confirmed multi-user every account could see every workspace. The filter is applied to
+    # `rows` IN PLACE, because this function re-reads rows immediately afterwards and a
+    # filtered copy in a new variable is silently discarded — which is exactly what the
+    # first draft did, and the leak was real until the test caught it.
     rows = await _workspace_rows(org)
+    _wp_filter_workspaces(request, rows)
     if not any(str(v.get("ws_id")) == _WORKSPACE_DEFAULT_ID for v in rows):
         # Ensured idempotently on read, exactly as the hosted engine does — which also lazily
         # backfills instances that predate server-side workspaces.
@@ -16829,6 +17351,11 @@ class WorkspaceBody(BaseModel):
 @app.post("/v1/hr/workspaces")
 async def workspaces_create(body: WorkspaceBody, request: Request) -> dict:
     org, member = await _pub_org_member(request)
+    # WORKPLANE: creating is not gated on an existing resource — there is no owner yet to check —
+    # but the creator must be a real signed-in user, or the new workspace would be unowned and
+    # therefore shared with the whole org on the very first read.
+    if _wp_authz.enabled() and wp_user(request) is None:
+        raise uhp_error(401, "invalid_credential", "Sign in to create a workspace.")
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(400, "a workspace needs a name")
@@ -16862,6 +17389,10 @@ async def workspaces_update(wid: str, body: WorkspaceBody, request: Request) -> 
     v = next((r for r in rows if str(r.get("ws_id")) == wid), None)
     if v is None:
         raise HTTPException(404, "workspace not found")
+    # WORKPLANE: renaming a workspace rewrites someone else's grouping unless ownership says
+    # otherwise. The owner is the `member` workspaces_create already stamps and never read, so
+    # this closes a real hole with no schema change and no second source of truth.
+    wp_gate(request, _wp_users.PERM_EDIT, owner=str(v.get("member") or ""))
     if body.name is not None and body.name.strip():
         v["name"] = body.name.strip()
     if body.description is not None:
@@ -17209,6 +17740,12 @@ async def list_harnesses_public(request: Request) -> dict:
     ws = str(p.get("workspace") or "")
     if ws:
         items = [i for i in items if _workspace_keep(i.get("workspace") or "", ws, bool(p.get("workspace_default")))]
+    # WORKPLANE: narrow the LIST by the same rule the by-id gate uses, not by a second
+    # predicate that can disagree with it. A list that returned every agent in the org while
+    # by-id refused would tell the user what exists and then fail them on click (58), which
+    # is worse than either answer alone. Callers that are not people (service calls, API
+    # keys) keep upstream's org-wide list — see wp_authz.can.
+    _wp_filter_rows(request, items, "member")
     items.sort(key=lambda x: x["createdAt"], reverse=True)
     return {"harnesses": items}
 
@@ -17624,12 +18161,33 @@ async def cloud_upload_status_all(request: Request) -> dict:
     return {"harnesses": out}
 
 
+
+def _wp_gate_harness_read(request: Request, v: dict, hid: str) -> None:
+    """WORKPLANE (PW2-T11..T15): a PUBLIC by-id harness read must agree with the filtered list.
+
+    The org-addressed twin and every mutation route already carry `wp_gate`; the public
+    family was the gap — the list hides a harness the caller may not view, while the
+    by-id read served it to anyone in the org. That is the §58 cross-user leak the
+    list filter exists to close.
+
+    The refusal is this route's own 404, not the gate's 403: the list hides the record
+    entirely, so a probe by another user must not be able to confirm the id exists —
+    the same concealment `_wp_gate_response` applies to the responses routes.
+    Non-person callers (API keys, service calls) keep upstream's behaviour: `wp_gate`
+    lets them through untouched.
+    """
+    try:
+        wp_gate(request, _wp_users.PERM_VIEW, _wp_owner(v), kind="harness", resource_id=hid)
+    except HTTPException:
+        raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+
 @app.get("/v1/harnesses/{hid}")
 async def get_harness_public(hid: str, request: Request) -> dict:
     org, _ = await _pub_org_member(request)
     v = await _vertex_get(hid)
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    _wp_gate_harness_read(request, v, hid)
     return _harness_out(await _mcp_migrate(org, hid, v))
 
 
@@ -17752,6 +18310,7 @@ async def get_harness_models_public(hid: str, request: Request) -> dict:
     v = await _vertex_get(hid)
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    _wp_gate_harness_read(request, v, hid)
     backend = (_backend_of_harness(v) or _backend_of_builtin(hid)
                or _route_backend(str(v.get("default_model") or ""), None))
     return {"harness_id": hid,
@@ -17767,6 +18326,7 @@ async def get_harness_skill_files_public(hid: str, skill_id: str, request: Reque
     v = await _vertex_get(hid)
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    _wp_gate_harness_read(request, v, hid)
     try:
         skills = json.loads(v.get("skills") or "[]")
     except Exception:  # noqa: BLE001
@@ -17786,6 +18346,7 @@ async def get_harness_plugin_files_public(hid: str, name: str, request: Request)
     v = await _vertex_get(hid)
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    _wp_gate_harness_read(request, v, hid)
     pe = _plugin_entry(v, name)
     files = await _plugin_files_of(pe, org)
     if not files:
@@ -17800,6 +18361,7 @@ async def export_harness_plugin_public(hid: str, request: Request) -> dict:
     v = await _vertex_get(hid)
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    _wp_gate_harness_read(request, v, hid)
     return await _harness_export_plugin(await _mcp_migrate(org, hid, v) or v)
 
 
@@ -17820,6 +18382,12 @@ async def publish_harness_plugin(hid: str, body: PluginPublishBody, request: Req
     if not v or v.get("org") != org or str(v.get("deleted")) in ("1", "true", "True"):
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
     v = await _mcp_migrate(org, hid, v)
+    # WORKPLANE (Phase 7): publishing a package replaces the CODE this harness runs on its next turn, so it is an
+    # edit of that harness rather than a read of it.
+    # The org-scoped twin of this route already carries the same gate, so without it here the
+    # unguarded public path is the one the console actually calls and the guarded twin protects
+    # nothing. No-op while HR_WORKPLANE_USERS=0, so a stock instance is unchanged.
+    wp_gate(request, _wp_users.PERM_EDIT, _wp_owner(v), kind="harness", resource_id=hid)
     item = {k: getattr(body, k) for k in ("name", "files", "blob") if getattr(body, k)}
     if not item.get("files") and not item.get("blob"):
         raise uhp_error(400, "invalid_input", "A package needs files or a blob handle.", "files")
@@ -17842,6 +18410,12 @@ async def update_harness_public(hid: str, body: HarnessBody, request: Request) -
     _p = await _principal(request)
     if _p.get("calibration") and str(body.calibrates or "") != str(v.get("calibrates") or ""):
         raise uhp_error(403, "forbidden", "A calibration credential cannot grant calibration.", "calibrates")
+    # WORKPLANE (Phase 7): the public PUT rewrites a harness's name, prompt, skills and installed plugins. The
+    # org-scoped PUT beside it is gated; this one was not.
+    # The org-scoped twin of this route already carries the same gate, so without it here the
+    # unguarded public path is the one the console actually calls and the guarded twin protects
+    # nothing. No-op while HR_WORKPLANE_USERS=0, so a stock instance is unchanged.
+    wp_gate(request, _wp_users.PERM_EDIT, _wp_owner(v), kind="harness", resource_id=hid)
     v = await _mcp_migrate(org, hid, v)
     if body.base and body.base != str(v.get("base") or ""):   # Harnesses §5.2, as in update_harness
         raise uhp_error(409, "harness_mismatch",
@@ -17865,6 +18439,15 @@ async def delete_harness_public(hid: str, request: Request) -> dict:
     v = await _vertex_get(hid)
     if not v or v.get("org") != org:
         raise uhp_error(404, "harness_not_found", "No harness with that id.", "harness_id")
+    # WORKPLANE (Phase 7): deletion is not reversible through the API: it scrubs the agent's credentials and takes
+    # it out of service for whoever owns it.
+    # The org-scoped twin of this route already carries the same gate, so without it here the
+    # unguarded public path is the one the console actually calls and the guarded twin protects
+    # nothing. No-op while HR_WORKPLANE_USERS=0, so a stock instance is unchanged.
+    wp_gate(request, _wp_users.PERM_DELETE, _wp_owner(v), kind="harness", resource_id=hid)
+    # WORKPLANE: administrator-only removal. The org-scoped twin of this route carries the same
+    # check, so gating only one of the pair would leave the path the console calls open.
+    wp_gate_delete(request, _wp_owner(v), hid)
     v = await _mcp_migrate(org, hid, v)
     await _vg_upsert("Harness", hid, {"deleted": "1"})
     # a deleted agent must not still be holding a database password, and must not still be
@@ -17873,3 +18456,1012 @@ async def delete_harness_public(hid: str, request: Request) -> dict:
     await _media_harness_purge(hid)
     await _plugins_discard(org, v)
     return {"id": hid, "deleted": True}
+
+
+# ── WORKPLANE: projects and activity (Phase 4; Contract 13/30/48) ────────────────────────────
+# The routes live at /v1/projects, not under /v1/hr/*, on purpose: 48 separates the Workplane
+# product concept from the HarnessRouter execution concept, and borrowing the hr namespace would
+# claim the two are the same thing.
+
+
+def _wp_filter_workspaces(request: Request, rows: list[dict]) -> None:
+    """Narrow `rows` IN PLACE to the workspaces this request's user may see.
+
+    A workspace record already carries the `member` who created it — upstream writes that field in
+    workspaces_create and never reads it. Reading it here closes a real cross-user hole with no
+    schema change and no migration.
+
+    A workspace nobody owns is shared rather than hidden, for the same reason an unowned harness
+    is: refusing to list it would let a record disappear by losing its last owner reference.
+
+    A caller that is not a person is left alone: 15 scopes this to users, and API keys and
+    service calls keep upstream's org-wide behaviour.
+    """
+    if not _wp_authz.enabled():
+        return
+    user = wp_user(request)
+    if user is None:
+        # "No verified user" has TWO causes and they must not share an answer.
+        #
+        # A caller that sent NO `x-workplane-user` is a service call, an API key, or a plain BFF
+        # request: §15 leaves those with upstream's org-wide behaviour, and the engine executor
+        # depends on it. A caller that sent one which did NOT verify is a liar -- a forged
+        # signature, or an account that no longer exists or was disabled.
+        #
+        # The first draft returned the rows unfiltered in both cases. That is what `can()` refuses
+        # already, and refusing it in the gate while serving it in the list is a split answer: one
+        # request names every agent on the instance, while the write paths 403 the same caller
+        # only after they have chosen a target. `can()` draws this distinction in three lines;
+        # this now asks it rather than re-deciding, so there is one rule and not two.
+        if (request.headers.get(_wp_authz.USER_HEADER) or "").strip():
+            rows[:] = []
+        return
+    rows[:] = [w for w in rows
+               if _wp_users.can(user, _wp_users.PERM_VIEW,
+                                resource_owner=str(w.get("member") or ""),
+                                shared=not str(w.get("member") or ""))]
+
+
+class WorkplaneProjectBody(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    harness_ids: list[str] | None = None
+    environment_ids: list[str] | None = None
+    workspace_ids: list[str] | None = None
+
+
+def _wp_project_user(request: Request):
+    """The signed-in user for a project route, or a 401.
+
+    Separate from wp_user() because these routes cannot fall back to "not a person, let them
+    through": a project list with no user in it would be every project on the instance.
+    """
+    user = wp_user(request)
+    if user is None:
+        raise uhp_error(401, "invalid_credential", "Sign in to use projects.")
+    return user
+
+
+@app.get("/v1/projects")
+async def workplane_list_projects(request: Request) -> dict:
+    """The projects this signed-in user may open — never the organization's whole set."""
+    if not _wp_authz.enabled():
+        return {"projects": []}
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    return {"projects": [p.describe(user)
+                         for p in workplane_projects.ProjectStore().visible_to(user, org)]}
+
+
+@app.get("/v1/projects/{pid}")
+async def workplane_get_project(pid: str, request: Request) -> dict:
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Workplane users are not enabled on this instance.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_projects.ProjectStore()
+    project = store.get(pid, org)
+    if not store.may_view(user, project):
+        # 403, not 404: the id came from the caller, so a permission answer is the truthful one.
+        # This is the same choice every Phase 3 gate makes.
+        raise uhp_error(403, "forbidden", "You cannot open this project.", "permission")
+    doc = project.describe(user)
+    doc["activity"] = workplane_projects.ActivityStore().for_project(user, project, limit=25)
+    return doc
+
+
+@app.post("/v1/projects")
+async def workplane_create_project(body: WorkplaneProjectBody, request: Request) -> dict:
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Workplane users are not enabled on this instance.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    name = (body.name or "").strip()
+    if not name:
+        raise uhp_error(400, "invalid_request", "A project needs a name.")
+    project = workplane_projects.ProjectStore().create(org, name, user.id,
+                                                       description=body.description or "")
+    workplane_projects.ActivityStore().record(
+        kind=workplane_projects.EV_PROJECT_CREATED, actor=user.id, org=project.org,
+        summary=f"created the project {project.name}", subject=project.id,
+        project_id=project.id)
+    return project.describe(user)
+
+
+@app.patch("/v1/projects/{pid}")
+async def workplane_update_project(pid: str, body: WorkplaneProjectBody,
+                                   request: Request) -> dict:
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Workplane users are not enabled on this instance.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_projects.ProjectStore()
+    project = store.get(pid, org)
+    if not store.may_edit(user, project):
+        raise uhp_error(403, "forbidden", "You cannot edit this project.", "permission")
+    store.update(project, name=body.name, description=body.description,
+                 harness_ids=body.harness_ids, environment_ids=body.environment_ids,
+                 workspace_ids=body.workspace_ids)
+    workplane_projects.ActivityStore().record(
+        kind=workplane_projects.EV_PROJECT_UPDATED, actor=user.id, org=project.org,
+        summary=f"updated the project {project.name}", subject=project.id,
+        project_id=project.id)
+    return project.describe(user)
+
+
+@app.delete("/v1/projects/{pid}")
+async def workplane_delete_project(pid: str, request: Request) -> dict:
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Workplane users are not enabled on this instance.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_projects.ProjectStore()
+    project = store.get(pid, org)
+    if not store.may_delete(user, project):
+        raise uhp_error(403, "forbidden", "You cannot delete this project.", "permission")
+    name, project_org = project.name, project.org
+    store.delete(project)
+    workplane_projects.ActivityStore().record(
+        kind=workplane_projects.EV_PROJECT_DELETED, actor=user.id, org=project_org,
+        summary=f"deleted the project {name}", subject=pid)
+    return {"id": pid, "deleted": True}
+
+
+@app.get("/v1/activity")
+async def workplane_activity(request: Request, limit: int = 50) -> dict:
+    """Product activity for the signed-in user.
+
+    Not runtime logs: 30 separates the two, and these events are written by the mutations above
+    rather than scraped out of the engine. The cap is applied server-side, so a large `limit` in
+    the query cannot widen it.
+    """
+    if not _wp_authz.enabled():
+        return {"activity": []}
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    return {"activity": workplane_projects.ActivityStore().recent(user, org, limit=limit)}
+
+
+# WORKPLANE: A05 Templates Package Routes
+@app.get("/v1/workplane/templates")
+async def workplane_list_templates(request: Request):
+    """List all templates for the signed-in user's organization."""
+    if not _wp_authz.enabled():
+        return {"templates": []}
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_templates.TemplateStore()
+    templates = store.list_templates(org)
+    return {"templates": [t.to_dict() for t in templates]}
+
+
+@app.get("/v1/workplane/templates/{template_id}/{version}")
+async def workplane_get_template(template_id: str, version: str, request: Request):
+    """Get a specific template by ID and version."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Templates not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_templates.TemplateStore()
+    template = store.get_template(template_id, version, org)
+    if not template:
+        raise uhp_error(404, "not_found", "Template not found.")
+    return template.to_dict()
+
+
+@app.get("/v1/workplane/templates/{template_id}/latest")
+async def workplane_get_latest_template(template_id: str, request: Request):
+    """Get the latest version of a template."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Templates not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_templates.TemplateStore()
+    template = store.get_latest_template(template_id, org)
+    if not template:
+        raise uhp_error(404, "not_found", "Template not found.")
+    return template.to_dict()
+
+
+@app.post("/v1/workplane/templates")
+async def workplane_create_template(body: dict, request: Request):
+    """Create a new template."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Templates not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_templates.TemplateStore()
+    
+    try:
+        template = workplane_templates.TemplateDefinition(
+            id=body.get('id', ''),
+            name=body.get('name', ''),
+            description=body.get('description', ''),
+            version=body.get('version', '1.0.0'),
+            role=body.get('role', ''),
+            instructions=body.get('instructions', ''),
+            skills=body.get('skills', []),
+            capability_requirements=body.get('capability_requirements', {}),
+            runtime_preferences=body.get('runtime_preferences', {}),
+            governance_defaults=body.get('governance_defaults', {}),
+            mission_presets=body.get('mission_presets', []),
+            deliverable_schema=body.get('deliverable_schema', {}),
+            status=body.get('status', 'draft'),
+            created_by=user.id
+        )
+        store.create_template(template)
+        return template.to_dict(), 201
+    except Exception as e:
+        raise uhp_error(400, "invalid_request", str(e))
+
+
+# WORKPLANE: A06 Knowledge Package Routes
+@app.get("/v1/workplane/knowledge/sources")
+async def workplane_list_knowledge_sources(request: Request):
+    """List all knowledge sources for the signed-in user's organization."""
+    if not _wp_authz.enabled():
+        return {"sources": []}
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_knowledge.KnowledgeStore()
+    sources = store.list_sources(org)
+    return {"sources": [s.to_dict() for s in sources]}
+
+
+@app.get("/v1/workplane/knowledge/items")
+async def workplane_list_knowledge_items(request: Request, source_id: str = None, workspace_id: str = None, project_id: str = None):
+    """List knowledge items with optional filters."""
+    if not _wp_authz.enabled():
+        return {"items": []}
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_knowledge.KnowledgeStore()
+    items = store.list_items(org, source_id=source_id, workspace_id=workspace_id, project_id=project_id)
+    return {"items": [i.to_dict() for i in items]}
+
+
+@app.post("/v1/workplane/knowledge/items")
+async def workplane_create_knowledge_item(body: dict, request: Request):
+    """Create a new knowledge item."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Knowledge not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_knowledge.KnowledgeStore()
+    
+    try:
+        item = workplane_knowledge.KnowledgeItem(
+            id=body.get('id', ''),
+            source_id=body.get('source_id', ''),
+            workspace_id=body.get('workspace_id'),
+            project_id=body.get('project_id'),
+            type=body.get('type', 'document'),
+            title=body.get('title', ''),
+            content=body.get('content', ''),
+            metadata=body.get('metadata', {}),
+            verification_status=body.get('verification_status', 'pending'),
+            created_by=user.id
+        )
+        store.create_item(item)
+        return item.to_dict(), 201
+    except Exception as e:
+        raise uhp_error(400, "invalid_request", str(e))
+
+
+@app.post("/v1/workplane/knowledge/items/{item_id}/verify")
+async def workplane_verify_knowledge_item(item_id: str, request: Request):
+    """Verify a knowledge item."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Knowledge not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = workplane_knowledge.KnowledgeStore()
+    
+    try:
+        item = store.verify_item(item_id, org, verified_by=user.id)
+        if not item:
+            raise uhp_error(404, "not_found", "Knowledge item not found.")
+        return item.to_dict()
+    except Exception as e:
+        raise uhp_error(400, "invalid_request", str(e))
+
+
+# WORKPLANE: A07 QoS basic package routes (Q0/Q1 operational monitoring) and A09 Delegation
+# package routes.
+#
+# Both stores are FILE-backed process singletons (A05/A06 use per-request ':memory:' stores,
+# which cannot hold a lifecycle between two requests): the alert lifecycle (threshold -> event
+# -> acknowledge -> resolve) and the delegation lifecycle (request -> start -> progress ->
+# complete -> result) are meaningless if the state vanishes between calls. Paths default to the
+# /data volume and are env-overridable for tests.
+#
+# The Flask blueprints under customization/assets (workplane_qos_basic_routes.py,
+# workplane_delegation_routes.py) are the reference contract; this gateway is FastAPI and has
+# never loaded a Flask app, so the routes are written here with the same field-for-field
+# validation.
+
+_wp_qos_basic_store_instance = None
+_wp_delegation_store_instance = None
+
+
+def _wp_qos_basic_store():
+    """The one QoS store for the process (file-backed, thread-local connections)."""
+    global _wp_qos_basic_store_instance
+    if _wp_qos_basic_store_instance is None:
+        path = os.environ.get("HR_WORKPLANE_QOS_STORE", "/data/workplane-qos-basic.db")
+        _wp_qos_basic_store_instance = workplane_qos_basic.QoSBasicStore(db_path=path)
+    return _wp_qos_basic_store_instance
+
+
+def _wp_delegation_store():
+    """The one delegation store for the process (file-backed, thread-local connections)."""
+    global _wp_delegation_store_instance
+    if _wp_delegation_store_instance is None:
+        path = os.environ.get("HR_WORKPLANE_DELEGATION_STORE", "/data/workplane-delegation.db")
+        _wp_delegation_store_instance = workplane_delegation.DelegationStore(db_path=path)
+    return _wp_delegation_store_instance
+
+
+# ── A07 QoS ────────────────────────────────────────────────────────────────────
+
+@app.post("/v1/workplane/qos/component-health", status_code=201)
+async def workplane_qos_update_component_health(body: dict, request: Request):
+    """Upsert the health status of one component (Q0)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("component_name", "status", "last_heartbeat",
+                  "response_time_ms", "error_rate", "details"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    if body["status"] not in workplane_qos_basic.COMPONENT_STATUS:
+        raise uhp_error(400, "invalid_request",
+                        f"Invalid status. Must be one of: {sorted(workplane_qos_basic.COMPONENT_STATUS)}")
+    if isinstance(body["details"], str):
+        try:
+            json.loads(body["details"])
+        except ValueError:
+            raise uhp_error(400, "invalid_request",
+                            "details must be a JSON object or a valid JSON string")
+    store = _wp_qos_basic_store()
+    # The store upsert is keyed by row id (INSERT OR REPLACE). Reuse the component's
+    # existing id so a repeated upsert updates the same row instead of inserting a
+    # duplicate that shadows it (get-by-component reads the first row for the name).
+    existing = store.get_component_health(body["component_name"])
+    health = workplane_qos_basic.ComponentHealth(
+        id=existing.id if existing else str(uuid.uuid4()),
+        component_name=body["component_name"],
+        status=body["status"],
+        last_heartbeat=body["last_heartbeat"],
+        response_time_ms=float(body["response_time_ms"]),
+        error_rate=float(body["error_rate"]),
+        details=body["details"],
+        checked_at=body.get("checked_at", ""),
+    )
+    store.update_component_health(health)
+    return {"id": health.id, "status": "updated"}
+
+
+@app.get("/v1/workplane/qos/component-health")
+async def workplane_qos_list_component_health(request: Request, status: str = ""):
+    """List component health statuses, optionally filtered by status (Q0)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = _wp_qos_basic_store()
+    rows = store.list_component_health(status if status else None)
+    return {"items": [h.to_dict() for h in rows]}
+
+
+@app.get("/v1/workplane/qos/component-health/{component_name}")
+async def workplane_qos_get_component_health(component_name: str, request: Request):
+    """Health status for one component (Q0)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    health = _wp_qos_basic_store().get_component_health(component_name)
+    if not health:
+        raise uhp_error(404, "not_found", f"Component health not found: {component_name}")
+    return health.to_dict()
+
+
+@app.post("/v1/workplane/qos/sla-metrics", status_code=201)
+async def workplane_qos_create_sla_metric(body: dict, request: Request):
+    """Record one SLA measurement (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("metric_name", "target_value", "current_value", "unit",
+                  "measurement_period_start", "measurement_period_end", "is_met"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    metric = workplane_qos_basic.SLAMetric(
+        id=str(uuid.uuid4()),
+        metric_name=body["metric_name"],
+        target_value=float(body["target_value"]),
+        current_value=float(body["current_value"]),
+        unit=body["unit"],
+        measurement_period_start=body["measurement_period_start"],
+        measurement_period_end=body["measurement_period_end"],
+        is_met=bool(body["is_met"]),
+        breach_reason=body.get("breach_reason"),
+        created_at=body.get("created_at", ""),
+    )
+    _wp_qos_basic_store().create_sla_metric(metric)
+    return {"id": metric.id, "status": "created"}
+
+
+@app.get("/v1/workplane/qos/sla-metrics")
+async def workplane_qos_list_sla_metrics(request: Request, metric_name: str = ""):
+    """List SLA metrics, optionally by name (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_qos_basic_store().list_sla_metrics(metric_name if metric_name else None)
+    return {"items": [m.to_dict() for m in rows]}
+
+
+@app.post("/v1/workplane/qos/uptime-records", status_code=201)
+async def workplane_qos_create_uptime_record(body: dict, request: Request):
+    """Record one uptime window (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("component_name", "period_start", "period_end", "uptime_seconds",
+                  "downtime_seconds", "uptime_percentage", "downtime_events", "notes"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    record = workplane_qos_basic.UptimeRecord(
+        id=str(uuid.uuid4()),
+        component_name=body["component_name"],
+        period_start=body["period_start"],
+        period_end=body["period_end"],
+        uptime_seconds=float(body["uptime_seconds"]),
+        downtime_seconds=float(body["downtime_seconds"]),
+        uptime_percentage=float(body["uptime_percentage"]),
+        downtime_events=int(body["downtime_events"]),
+        notes=body["notes"],
+        created_at=body.get("created_at", ""),
+    )
+    _wp_qos_basic_store().create_uptime_record(record)
+    return {"id": record.id, "status": "created"}
+
+
+@app.get("/v1/workplane/qos/uptime-records")
+async def workplane_qos_list_uptime_records(request: Request, component_name: str = ""):
+    """List uptime records, optionally by component (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_qos_basic_store().list_uptime_records(component_name if component_name else None)
+    return {"items": [r.to_dict() for r in rows]}
+
+
+@app.post("/v1/workplane/qos/response-time", status_code=201)
+async def workplane_qos_create_response_time_metric(body: dict, request: Request):
+    """Record one response-time measurement set (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("endpoint_or_operation", "avg_response_time_ms", "p50_response_time_ms",
+                  "p95_response_time_ms", "p99_response_time_ms", "max_response_time_ms",
+                  "request_count", "measurement_period_start", "measurement_period_end"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    metric = workplane_qos_basic.ResponseTimeMetric(
+        id=str(uuid.uuid4()),
+        endpoint_or_operation=body["endpoint_or_operation"],
+        avg_response_time_ms=float(body["avg_response_time_ms"]),
+        p50_response_time_ms=float(body["p50_response_time_ms"]),
+        p95_response_time_ms=float(body["p95_response_time_ms"]),
+        p99_response_time_ms=float(body["p99_response_time_ms"]),
+        max_response_time_ms=float(body["max_response_time_ms"]),
+        request_count=int(body["request_count"]),
+        measurement_period_start=body["measurement_period_start"],
+        measurement_period_end=body["measurement_period_end"],
+        created_at=body.get("created_at", ""),
+    )
+    _wp_qos_basic_store().create_response_time_metric(metric)
+    return {"id": metric.id, "status": "created"}
+
+
+@app.get("/v1/workplane/qos/response-time")
+async def workplane_qos_list_response_time_metrics(request: Request, endpoint: str = ""):
+    """List response-time metrics, optionally by endpoint (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_qos_basic_store().list_response_time_metrics(endpoint if endpoint else None)
+    return {"items": [m.to_dict() for m in rows]}
+
+
+@app.post("/v1/workplane/qos/alert-thresholds", status_code=201)
+async def workplane_qos_create_alert_threshold(body: dict, request: Request):
+    """Define when a metric raises an alert (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("metric_name", "threshold_type", "threshold_value", "severity"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    if body["threshold_type"] not in ("above", "below", "range"):
+        raise uhp_error(400, "invalid_request", "threshold_type must be 'above', 'below', or 'range'")
+    if body["severity"] not in workplane_qos_basic.ALERT_SEVERITY:
+        raise uhp_error(400, "invalid_request",
+                        f"Invalid severity. Must be one of: {sorted(workplane_qos_basic.ALERT_SEVERITY)}")
+    threshold = workplane_qos_basic.AlertThreshold(
+        id=str(uuid.uuid4()),
+        metric_name=body["metric_name"],
+        threshold_type=body["threshold_type"],
+        threshold_value=float(body["threshold_value"]),
+        severity=body["severity"],
+        component_name=body.get("component_name"),
+        is_active=bool(body.get("is_active", True)),
+        notification_channel=body.get("notification_channel"),
+        created_at=body.get("created_at", ""),
+    )
+    _wp_qos_basic_store().create_alert_threshold(threshold)
+    return {"id": threshold.id, "status": "created"}
+
+
+@app.get("/v1/workplane/qos/alert-thresholds")
+async def workplane_qos_list_alert_thresholds(request: Request,
+                                              metric_name: str = "", active_only: str = "false"):
+    """List alert thresholds (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_qos_basic_store().list_alert_thresholds(
+        metric_name if metric_name else None, active_only.lower() == "true")
+    return {"items": [t.to_dict() for t in rows]}
+
+
+@app.post("/v1/workplane/qos/alert-events", status_code=201)
+async def workplane_qos_create_alert_event(body: dict, request: Request):
+    """Record a fired alert (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("metric_name", "triggered_value", "threshold_value", "severity", "notes"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    if body["severity"] not in workplane_qos_basic.ALERT_SEVERITY:
+        raise uhp_error(400, "invalid_request",
+                        f"Invalid severity. Must be one of: {sorted(workplane_qos_basic.ALERT_SEVERITY)}")
+    event = workplane_qos_basic.AlertEvent(
+        id=str(uuid.uuid4()),
+        metric_name=body["metric_name"],
+        triggered_value=float(body["triggered_value"]),
+        threshold_value=float(body["threshold_value"]),
+        severity=body["severity"],
+        component_name=body.get("component_name"),
+        notes=body["notes"],
+    )
+    _wp_qos_basic_store().create_alert_event(event)
+    return {"id": event.id, "status": "created"}
+
+
+@app.post("/v1/workplane/qos/alert-events/{alert_id}/acknowledge")
+async def workplane_qos_acknowledge_alert(alert_id: str, body: dict, request: Request):
+    """Acknowledge a fired alert (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    if not body or "acknowledged_by" not in body:
+        raise uhp_error(400, "invalid_request", "acknowledged_by required")
+    if not _wp_qos_basic_store().acknowledge_alert(alert_id, body["acknowledged_by"]):
+        raise uhp_error(404, "not_found", f"Alert not found: {alert_id}")
+    return {"status": "acknowledged"}
+
+
+@app.post("/v1/workplane/qos/alert-events/{alert_id}/resolve")
+async def workplane_qos_resolve_alert(alert_id: str, request: Request):
+    """Resolve a fired alert (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    if not _wp_qos_basic_store().resolve_alert(alert_id):
+        raise uhp_error(404, "not_found", f"Alert not found: {alert_id}")
+    return {"status": "resolved"}
+
+
+@app.get("/v1/workplane/qos/alert-events")
+async def workplane_qos_list_alert_events(request: Request, severity: str = "",
+                                          unresolved_only: str = "false"):
+    """List alert events (Q1)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "QoS not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_qos_basic_store().list_alert_events(
+        severity if severity else None, unresolved_only.lower() == "true")
+    return {"items": [e.to_dict() for e in rows]}
+
+
+# ── A09 Delegation ─────────────────────────────────────────────────────────────
+
+@app.post("/v1/workplane/delegation/requests", status_code=201)
+async def workplane_delegation_create_request(body: dict, request: Request):
+    """Open a delegation request from a parent mission to a child agent (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("parent_mission_id", "child_agent_id", "delegation_type",
+                  "task_description", "constraints", "priority"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    if body["delegation_type"] not in ("subtask", "expertise", "parallel", "sequential"):
+        raise uhp_error(400, "invalid_request",
+                        "delegation_type must be 'subtask', 'expertise', 'parallel', or 'sequential'")
+    if body["priority"] not in ("low", "medium", "high", "critical"):
+        raise uhp_error(400, "invalid_request",
+                        "priority must be 'low', 'medium', 'high', or 'critical'")
+    delegation = workplane_delegation.DelegationRequest(
+        id=str(uuid.uuid4()),
+        parent_mission_id=body["parent_mission_id"],
+        child_agent_id=body["child_agent_id"],
+        delegation_type=body["delegation_type"],
+        task_description=body["task_description"],
+        constraints=body["constraints"],
+        deadline=body.get("deadline"),
+        priority=body["priority"],
+        status=body.get("status", "pending"),
+        created_at=body.get("created_at", ""),
+    )
+    _wp_delegation_store().create_delegation_request(delegation)
+    return {"id": delegation.id, "status": "created"}
+
+
+@app.get("/v1/workplane/delegation/requests")
+async def workplane_delegation_list_requests(request: Request,
+                                             parent_mission_id: str = "", status: str = ""):
+    """List delegation requests (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_delegation_store().list_delegation_requests(
+        parent_mission_id if parent_mission_id else None,
+        status if status else None)
+    return {"items": [d.to_dict() for d in rows]}
+
+
+@app.get("/v1/workplane/delegation/requests/{delegation_id}")
+async def workplane_delegation_get_request(delegation_id: str, request: Request):
+    """One delegation request (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    delegation = _wp_delegation_store().get_delegation_request(delegation_id)
+    if not delegation:
+        raise uhp_error(404, "not_found", f"Delegation request not found: {delegation_id}")
+    return delegation.to_dict()
+
+
+@app.post("/v1/workplane/delegation/requests/{delegation_id}/start")
+async def workplane_delegation_start_request(delegation_id: str, request: Request):
+    """Start a pending delegation (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    if not _wp_delegation_store().start_delegation(delegation_id):
+        raise uhp_error(400, "invalid_request",
+                        f"Cannot start delegation (not pending or not found): {delegation_id}")
+    return {"status": "started"}
+
+
+@app.post("/v1/workplane/delegation/requests/{delegation_id}/complete")
+async def workplane_delegation_complete_request(delegation_id: str, body: dict, request: Request):
+    """Complete a delegation with its outcome (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    if not body or "status" not in body or body["status"] not in ("completed", "failed", "cancelled"):
+        raise uhp_error(400, "invalid_request", "status must be 'completed', 'failed', or 'cancelled'")
+    if not _wp_delegation_store().update_delegation_status(
+            delegation_id, body["status"], result=body.get("result"),
+            error_message=body.get("error_message")):
+        raise uhp_error(404, "not_found", f"Delegation request not found: {delegation_id}")
+    return {"status": "updated"}
+
+
+@app.post("/v1/workplane/delegation/child-missions", status_code=201)
+async def workplane_delegation_create_child_mission(body: dict, request: Request):
+    """Track a child mission opened by a delegation (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("parent_mission_id", "delegation_id", "child_agent_id", "mission_state",
+                  "progress_percentage", "completed_tasks", "resources_consumed", "status"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    if body["status"] not in workplane_delegation.CHILD_STATUS:
+        raise uhp_error(400, "invalid_request",
+                        f"Invalid status. Must be one of: {sorted(workplane_delegation.CHILD_STATUS)}")
+    child = workplane_delegation.ChildMission(
+        id=str(uuid.uuid4()),
+        parent_mission_id=body["parent_mission_id"],
+        delegation_id=body["delegation_id"],
+        child_agent_id=body["child_agent_id"],
+        mission_state=body["mission_state"],
+        progress_percentage=float(body["progress_percentage"]),
+        current_task=body.get("current_task"),
+        completed_tasks=body["completed_tasks"],
+        resources_consumed=body["resources_consumed"],
+        status=body["status"],
+        error_message=body.get("error_message"),
+        created_at=body.get("created_at", ""),
+    )
+    _wp_delegation_store().create_child_mission(child)
+    return {"id": child.id, "status": "created"}
+
+
+@app.get("/v1/workplane/delegation/child-missions")
+async def workplane_delegation_list_child_missions(request: Request,
+                                                   parent_mission_id: str = "", status: str = ""):
+    """List child missions (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_delegation_store().list_child_missions(
+        parent_mission_id if parent_mission_id else None,
+        status if status else None)
+    return {"items": [c.to_dict() for c in rows]}
+
+
+@app.get("/v1/workplane/delegation/child-missions/{child_id}")
+async def workplane_delegation_get_child_mission(child_id: str, request: Request):
+    """One child mission (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    child = _wp_delegation_store().get_child_mission(child_id)
+    if not child:
+        raise uhp_error(404, "not_found", f"Child mission not found: {child_id}")
+    return child.to_dict()
+
+
+@app.post("/v1/workplane/delegation/child-missions/{child_id}/progress")
+async def workplane_delegation_update_child_progress(child_id: str, body: dict, request: Request):
+    """Advance a child mission's progress (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    if not body or "progress_percentage" not in body:
+        raise uhp_error(400, "invalid_request", "progress_percentage required")
+    if not _wp_delegation_store().update_child_progress(
+            child_id, float(body["progress_percentage"]),
+            current_task=body.get("current_task"), completed_tasks=body.get("completed_tasks")):
+        raise uhp_error(404, "not_found", f"Child mission not found: {child_id}")
+    return {"status": "updated"}
+
+
+@app.post("/v1/workplane/delegation/child-missions/{child_id}/complete")
+async def workplane_delegation_complete_child_mission(child_id: str, body: dict, request: Request):
+    """Close a child mission (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    if not body or "status" not in body or body["status"] not in ("completed", "failed", "cancelled"):
+        raise uhp_error(400, "invalid_request", "status must be 'completed', 'failed', or 'cancelled'")
+    if not _wp_delegation_store().complete_child_mission(
+            child_id, body["status"], error_message=body.get("error_message")):
+        raise uhp_error(404, "not_found", f"Child mission not found: {child_id}")
+    return {"status": "completed"}
+
+
+@app.post("/v1/workplane/delegation/results", status_code=201)
+async def workplane_delegation_create_result(body: dict, request: Request):
+    """Record the result of a completed delegation (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("parent_mission_id", "delegation_id", "child_agent_id",
+                  "success", "output", "metrics", "attribution"):
+        if field not in body:
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    result = workplane_delegation.DelegationResult(
+        id=str(uuid.uuid4()),
+        parent_mission_id=body["parent_mission_id"],
+        delegation_id=body["delegation_id"],
+        child_agent_id=body["child_agent_id"],
+        success=bool(body["success"]),
+        output=body["output"],
+        metrics=body["metrics"],
+        quality_score=body.get("quality_score"),
+        attribution=body["attribution"],
+        created_at=body.get("created_at", ""),
+    )
+    _wp_delegation_store().create_delegation_result(result)
+    return {"id": result.id, "status": "created"}
+
+
+@app.get("/v1/workplane/delegation/results")
+async def workplane_delegation_list_results(request: Request,
+                                            parent_mission_id: str = "", delegation_id: str = ""):
+    """List delegation results (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_delegation_store().list_delegation_results(
+        parent_mission_id if parent_mission_id else None,
+        delegation_id if delegation_id else None)
+    return {"items": [r.to_dict() for r in rows]}
+
+
+@app.get("/v1/workplane/delegation/results/{result_id}")
+async def workplane_delegation_get_result(result_id: str, request: Request):
+    """One delegation result (A09)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Delegation not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    result = _wp_delegation_store().get_delegation_result(result_id)
+    if not result:
+        raise uhp_error(404, "not_found", f"Delegation result not found: {result_id}")
+    return result.to_dict()
+
+# WORKPLANE: A01 Mission package routes — the FastAPI wiring for the durable Mission store.
+#
+# workplane_missions.py owns persistence and is deliberately authorization-free; THIS boundary
+# decides who may see or change a Mission:
+#   - list/read : the owner, or an administrator (the same admin semantics the Project routes use);
+#   - create    : any signed-in user — owner_id is taken from the signed-in user, never from the
+#                 body (a caller must not be able to mint a Mission owned by someone else);
+#   - task/commitment : owner or administrator.
+#
+# The store is a FILE-backed process singleton for the same reason A07/A09 are: a Mission's
+# draft -> (future) activation lifecycle is meaningless if it vanishes between requests.
+# The Flask blueprint workplane_mission_routes.py is reference-only: it imports a module that
+# does not exist in this tree, and its field contract predates the current store.
+
+_wp_mission_store_instance = None
+
+
+def _wp_mission_store():
+    """The one Mission store for the process (file-backed)."""
+    global _wp_mission_store_instance
+    if _wp_mission_store_instance is None:
+        _wp_mission_store_instance = workplane_missions.MissionStore()
+    return _wp_mission_store_instance
+
+
+def _wp_mission_gate(mission, user):
+    """Owner or administrator may open a Mission — the same split the Project routes use."""
+    if mission.owner_id != user.id and not _wp_users.can_administer(user):
+        raise uhp_error(403, "forbidden", "You cannot open this Mission.", "permission")
+
+
+@app.get("/v1/workplane/missions")
+async def workplane_missions_list(request: Request, workspace_id: str = ""):
+    """The Missions this signed-in user may open — own Missions, or every one for an admin."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Missions not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    rows = _wp_mission_store().list_missions(org=org, workspace_id=workspace_id or None)
+    visible = [m for m in rows if m.owner_id == user.id or _wp_users.can_administer(user)]
+    return {"missions": [m.to_json() for m in visible]}
+
+
+@app.post("/v1/workplane/missions", status_code=201)
+async def workplane_missions_create(body: dict, request: Request):
+    """Create a draft Mission (A01). The owner is the signed-in user, never the body."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Missions not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("workspace_id", "agent_id", "title", "objective"):
+        if not str(body.get(field) or "").strip():
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    try:
+        mission = _wp_mission_store().create_mission(
+            org=org,
+            workspace_id=str(body["workspace_id"]),
+            agent_id=str(body["agent_id"]),
+            owner_id=user.id,
+            title=str(body["title"]),
+            objective=str(body["objective"]),
+            mode=str(body.get("mode") or "objective"),
+            autonomy_profile=str(body.get("autonomy_profile") or "supervised"),
+        )
+    except workplane_missions.MissionError as e:
+        raise uhp_error(400, "invalid_request", str(e))
+    return {"mission": mission.to_json()}
+
+
+@app.get("/v1/workplane/missions/{mission_id}")
+async def workplane_missions_get(mission_id: str, request: Request):
+    """One Mission with its contract versions, work plan, commitments and decisions."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Missions not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    store = _wp_mission_store()
+    try:
+        mission = store.get_mission(mission_id, org=org)
+    except workplane_missions.MissionNotFound:
+        raise uhp_error(404, "not_found", "Mission not found.")
+    _wp_mission_gate(mission, user)
+    return {"mission": mission.to_json(),
+            "msc_versions": store.msc_versions(mission_id),
+            "tasks": store.tasks(mission_id),
+            "commitments": store.commitments(mission_id),
+            "acceptance_decisions": store.acceptance_decisions(mission_id)}
+
+
+@app.post("/v1/workplane/missions/{mission_id}/tasks", status_code=201)
+async def workplane_missions_add_task(mission_id: str, body: dict, request: Request):
+    """Plan one Task on a Mission. Planning work; it does not start an agent (A01)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Missions not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("title", "instruction"):
+        if not str(body.get(field) or "").strip():
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    store = _wp_mission_store()
+    try:
+        mission = store.get_mission(mission_id, org=org)
+    except workplane_missions.MissionNotFound:
+        raise uhp_error(404, "not_found", "Mission not found.")
+    _wp_mission_gate(mission, user)
+    try:
+        return store.create_task(mission_id, title=str(body["title"]),
+                                 instruction=str(body["instruction"]),
+                                 assignee_agent_id=str(body.get("assignee_agent_id") or ""))
+    except workplane_missions.MissionError as e:
+        raise uhp_error(400, "invalid_request", str(e))
+
+
+@app.post("/v1/workplane/missions/{mission_id}/commitments", status_code=201)
+async def workplane_missions_add_commitment(mission_id: str, body: dict, request: Request):
+    """Attach one measurable Commitment to the Mission's active contract (A01)."""
+    if not _wp_authz.enabled():
+        raise uhp_error(404, "not_found", "Missions not enabled.")
+    user = _wp_project_user(request)
+    org, _member = await _pub_org_member(request)
+    for field in ("kind", "metric", "unit", "comparator", "threshold", "evaluation_window"):
+        if not str(body.get(field) or "").strip():
+            raise uhp_error(400, "invalid_request", f"Missing required field: {field}")
+    store = _wp_mission_store()
+    try:
+        mission = store.get_mission(mission_id, org=org)
+    except workplane_missions.MissionNotFound:
+        raise uhp_error(404, "not_found", "Mission not found.")
+    _wp_mission_gate(mission, user)
+    try:
+        return store.create_commitment(
+            mission_id, kind=str(body["kind"]), metric=str(body["metric"]),
+            unit=str(body["unit"]), comparator=str(body["comparator"]),
+            threshold=str(body["threshold"]), evaluation_window=str(body["evaluation_window"]),
+            mandatory=bool(body.get("mandatory", True)),
+            evidence_schema=body.get("evidence_schema") or {},
+        )
+    except workplane_missions.MissionError as e:
+        raise uhp_error(400, "invalid_request", str(e))
