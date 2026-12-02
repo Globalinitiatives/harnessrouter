@@ -1,0 +1,221 @@
+/* Workplane product layer - WP-STUDIO-UI-001 v2 redesign
+   Loads after upstream v2 skin. Replaces legacy stopgaps with design system.
+   Preserves L1 test selectors for compatibility. */
+
+:root {
+  /* WP-STUDIO-UI-001 v2 reference tokens (light) */
+  --wp-nav: #17243b;
+  --wp-bg: #f5f7fa;
+  --wp-ink: #18243a;
+  --wp-muted: #52637a;
+  --wp-line: #dce3ec;
+  --wp-blue: #315cdb;
+  --wp-green: #19734c;
+  --wp-amber: #966000;
+  --wp-red: #b42335;
+  
+  /* Legacy aliases for L1 compatibility */
+  --wp-ink-legacy: #172033;
+  --wp-copy-legacy: #526079;
+  --wp-muted-legacy: #77839a;
+  --wp-line-legacy: #dde3ee;
+  --wp-canvas-legacy: #f4f6fa;
+  --wp-surface-legacy: #ffffff;
+  --wp-blue-legacy: #3d5afe;
+  --wp-navy-legacy: #101828;
+  --wp-success-legacy: #08785f;
+  --wp-warning-legacy: #a35a08;
+  --wp-danger-legacy: #c43d4d;
+  
+  /* v2 token remap */
+  --v2-bg: var(--wp-bg);
+  --v2-card: var(--wp-surface-legacy);
+  --v2-ink: var(--wp-ink);
+  --v2-body: var(--wp-muted);
+  --v2-sec: var(--wp-muted);
+  --v2-line: var(--wp-line);
+  --v2-row: var(--wp-surface-legacy);
+  --v2-accent: var(--wp-blue);
+  --v2-accent-hover: #2a4bb5;
+}
+
+body { margin: 0; background: var(--wp-bg); color: var(--wp-ink); font: 14px/1.5 Arial, sans-serif; }
+
+/* Navigation - reuse Shell v2-side but override colors */
+.v2-side { background: var(--wp-nav); }
+.v2-item[aria-current='page'] { background: rgba(48, 73, 113, 0.8); color: #fff; }
+.v2-item { color: #bcc9dc; }
+.v2-item:hover { background: rgba(255,255,255,0.075); color: #fff; }
+.v2-wscard { background: #24344e; border-color: #3b4b63; }
+.v2-wscard .v2-wsname { color: #fff; }
+.v2-wscard .v2-wskicker { color: #acbad0; }
+.v2-group-label { color: #8b9bb4; }
+
+/* Page structure - preserves L1 selectors */
+.page { width: min(1280px, 100%); margin: 0 auto; padding: 42px 48px 64px; }
+.page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin: 0 0 32px; padding: 0 0 24px; border-bottom: 1px solid var(--wp-line); }
+.wp-overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 0 0 34px; }
+
+/* KPI Cards (Overview) */
+.wp-overview-card { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; min-height: 108px; padding: 18px; border: 1px solid var(--wp-line); border-radius: 11px; background: rgba(255,255,255,0.88); }
+.wp-overview-card strong { display: block; font-size: 34px; line-height: 1.3; font-weight: 700; margin: 7px 0; color: var(--wp-ink); }
+.wp-overview-card small { color: var(--wp-muted); font-size: 13px; }
+
+/* Mission cards - preserve L1 selectors */
+.wp-mission-card { border: 1px solid var(--wp-line); border-radius: 11px; background: white; }
+.wp-mission-card h3 { margin: 0 0 8px; font-size: 16px; }
+.wp-mission-card p { margin: 0; color: var(--wp-muted); font-size: 13px; }
+
+/* State badges - preserve L1 selectors */
+.wp-state { display: inline-flex; padding: 4px 8px; border-radius: 99px; background: #eff2f7; color: var(--wp-muted); font-size: 12px; }
+.wp-state--active { background: #e2f3e9; color: var(--wp-green); }
+.wp-state--paused, .wp-state--draft { background: #fff9ec; color: var(--wp-amber); }
+.wp-state--terminated { background: #fdeeed; color: var(--wp-red); }
+
+/* Progress bars */
+.progress-bar { height: 7px; width: 96px; border-radius: 10px; background: var(--wp-line); overflow: hidden; }
+.progress-bar > div { display: block; height: 100%; background: var(--wp-blue); border-radius: 10px; }
+
+/* Overview grid */
+.wp-overview-grid { gap: 16px; }
+.wp-overview-card { border-radius: 11px; }
+
+/* Overview hero - solid navy, NO gradients */
+#view-home .page-header { background: var(--wp-nav); color: #fff; border: none; border-radius: 11px; padding: 24px 32px; margin-bottom: 32px; }
+#view-home .page-header h1 { color: #fff; margin: 0 0 7px; font-size: 32px; letter-spacing: -0.7px; }
+#view-home .page-header p { color: #a7b5cb; margin: 0; }
+
+/* Active missions table (Overview section) */
+.wp-missions-table { width: 100%; border-collapse: collapse; margin-top: 24px; }
+.wp-missions-table th { background: var(--wp-bg); color: var(--wp-muted); font-size: 12px; font-weight: 500; padding: 10px 20px; }
+.wp-missions-table td { padding: 19px 20px; border-bottom: 1px solid #e6ebf1; font-size: 14px; }
+.wp-missions-table tr:last-child td { border: 0; }
+.wp-missions-table .dot { display: inline-block; width: 7px; height: 7px; background: currentColor; border-radius: 50%; margin-right: 7px; vertical-align: 2px; }
+.wp-missions-table .ok { color: var(--wp-green); }
+.wp-missions-table .warn { color: var(--wp-amber); }
+.wp-missions-table .bad { color: var(--wp-red); }
+
+/* Bottom split (Overview) */
+.wp-overview-bottom { display: grid; grid-template-columns: 1.66fr 1fr; gap: 18px; margin-top: 24px; }
+.wp-attention-card, .wp-health-card { background: white; border: 1px solid var(--wp-line); border-radius: 11px; }
+.wp-card-head { display: flex; justify-content: space-between; align-items: center; padding: 18px 20px; gap: 10px; }
+.wp-card-head h2 { font-size: 18px; margin: 0; }
+
+/* Attention section */
+.wp-attention-item { display: flex; gap: 12px; align-items: flex-start; padding: 0 20px 20px; }
+.wp-attention-item .dot { background: #d6a349; width: 12px; height: 12px; margin-top: 5px; }
+.wp-attention-item > div { flex: 1; }
+.wp-attention-item strong { display: block; }
+.wp-attention-item small { color: var(--wp-muted); font-size: 12px; }
+.wp-attention-item a { display: inline-block; margin-top: 10px; font-size: 13px; font-weight: 600; color: var(--wp-blue); }
+
+/* Health section */
+.wp-health-grid { padding: 0 20px 17px; display: flex; flex-direction: column; gap: 10px; }
+.wp-health-item { display: flex; justify-content: space-between; align-items: center; }
+.wp-health-item .dot { background: currentColor; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; }
+.wp-health-item .ok { color: var(--wp-green); }
+
+/* Mission command center rail (76px icon-only) */
+.mission-rail { width: 76px; align-items: center; padding: 18px 10px; gap: 13px; }
+.mission-rail .nav a { padding: 13px; }
+.mission-rail .nav svg { width: 22px; height: 22px; }
+
+/* Mission top bar (58px) */
+.mission-top { height: 58px; padding: 0 26px; background: white; border-bottom: 1px solid var(--wp-line); display: flex; align-items: center; justify-content: space-between; color: var(--wp-muted); font-size: 13px; }
+
+/* Mission heading */
+.mission-heading { padding: 19px 26px 16px; display: flex; justify-content: space-between; align-items: flex-start; gap: 15px; }
+.mission-heading h1 { font-size: 29px; display: inline-block; margin-right: 14px; margin: 0; }
+.mission-status { display: inline-block; background: #e2f3e9; color: var(--wp-green); padding: 4px 10px; border-radius: 6px; font-size: 13px; vertical-align: 4px; }
+.mission-actions { display: flex; gap: 10px; flex-shrink: 0; }
+.mission-actions button { padding: 10px 16px; }
+.mission-actions .wp-btn-pause { background: var(--wp-blue); color: white; border-color: var(--wp-blue); }
+.mission-actions .wp-btn-cancel { background: var(--wp-red); color: white; border-color: var(--wp-red); }
+
+/* Mission tabs */
+.mission-tabs { display: flex; gap: 24px; padding: 0 26px; background: white; border-bottom: 1px solid var(--wp-line); overflow: auto; white-space: nowrap; }
+.mission-tabs a { padding: 14px 0; color: var(--wp-muted); font-size: 14px; }
+.mission-tabs a.active { color: var(--wp-blue); border-bottom: 3px solid var(--wp-blue); font-weight: 600; }
+
+/* Mission command layout */
+.mission-command { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(270px, 1fr); gap: 20px; padding: 22px 24px; max-width: 1600px; margin: auto; }
+.mission-stack { display: flex; flex-direction: column; gap: 18px; }
+
+/* Mission objective card */
+.mission-objective { padding: 19px 22px; background: white; border: 1px solid var(--wp-line); border-radius: 11px; }
+.mission-eyebrow { font-size: 12px; color: #64748b; letter-spacing: 0.6px; margin-bottom: 10px; }
+.mission-objective strong { font-size: 17px; display: block; margin-bottom: 6px; }
+.mission-objective p { margin: 0; color: var(--wp-muted); font-size: 13px; }
+.mission-objective a { display: inline-block; margin-top: 8px; font-size: 13px; color: var(--wp-blue); }
+
+/* Mission activity timeline */
+.mission-timeline { padding: 4px 22px 16px; }
+.mission-event { border-left: 2px solid var(--wp-line); padding: 0 0 24px 18px; position: relative; }
+.mission-event:before { content: ''; position: absolute; left: -6px; top: 5px; width: 10px; height: 10px; border-radius: 50%; background: var(--wp-green); }
+.mission-event:last-child:before { background: var(--wp-blue); }
+.mission-event:last-child { border-color: transparent; padding-bottom: 8px; }
+.mission-event time { float: right; color: #64748b; font-size: 12px; }
+.mission-event strong { display: block; }
+.mission-event p { font-size: 13px; margin-top: 4px; color: var(--wp-muted); }
+
+/* Mission composer */
+.mission-composer { margin: 0 20px 20px; border: 1px solid var(--wp-line); background: #f8fafc; border-radius: 9px; padding: 12px; }
+.mission-composer textarea { width: 100%; border: 0; background: transparent; resize: vertical; min-height: 48px; font: inherit; color: var(--wp-ink); }
+.mission-composer footer { display: flex; justify-content: space-between; align-items: center; }
+.mission-composer footer a { font-size: 13px; color: var(--wp-blue); }
+.mission-composer footer button { padding: 5px 13px; }
+
+/* Task list */
+.mission-task-list { padding: 0 20px 19px; }
+.mission-task { display: flex; gap: 12px; margin: 9px 0; align-items: center; }
+.mission-task b { font-size: 18px; font-weight: 400; }
+.mission-task .wp-task-done { color: var(--wp-green); }
+.mission-task .wp-task-pending { color: var(--wp-muted); }
+.mission-task .wp-task-active { color: var(--wp-blue); }
+
+/* QoS evidence section */
+.mission-qos-panel { padding: 0 20px 19px; }
+.mission-qos-panel p { margin: 9px 0; }
+.mission-qos-panel a { display: inline-block; margin-top: 9px; font-size: 13px; color: var(--wp-blue); }
+
+/* QoS Center (Overview + tabs) */
+.qos-tabs { display: flex; gap: 24px; padding: 0 32px; background: white; border-bottom: 1px solid var(--wp-line); overflow: auto; white-space: nowrap; margin-bottom: 24px; }
+.qos-tabs a { padding: 14px 0; color: var(--wp-muted); font-size: 14px; }
+.qos-tabs a.active { color: var(--wp-blue); border-bottom: 3px solid var(--wp-blue); font-weight: 600; }
+.qos-tabs a::after { content: '|'; margin-left: 24px; color: var(--wp-muted); }
+.qos-tabs a:last-child::after { content: ''; }
+
+/* Capacity Planning pages */
+.wp-capacity-tabs { display: flex; gap: 20px; margin-bottom: 24px; }
+.wp-capacity-tabs button { padding: 10px 16px; border: 1px solid var(--wp-line); border-radius: 8px; background: white; color: var(--wp-muted); font-size: 14px; }
+.wp-capacity-tabs button.active { background: var(--wp-blue); color: white; border-color: var(--wp-blue); }
+
+/* Responsive */
+@media (max-width: 900px) {
+  .mission-rail { width: 60px; }
+  .page { padding: 42px 24px 64px; }
+  .wp-overview-bottom { grid-template-columns: 1fr; }
+  .mission-command { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 640px) {
+  .page { padding: 32px 16px 48px; }
+  .wp-overview-grid { grid-template-columns: 1fr; }
+  .wp-overview-bottom { grid-template-columns: 1fr; }
+  .mission-command { grid-template-columns: 1fr; }
+}
+
+/* Helper classes */
+.wp-btn-primary { background: var(--wp-blue); color: white; border-color: var(--wp-blue); font-weight: 600; }
+.wp-btn-outline { background: white; color: var(--wp-blue); border: 1px solid var(--wp-blue); }
+.wp-btn-danger { background: var(--wp-red); color: white; border-color: var(--wp-red); }
+.wp-link { color: var(--wp-blue); text-decoration: none; }
+.wp-link:hover { text-decoration: underline; }
+
+/* Link button */
+.linkbutton { display: inline-block; padding: 10px 16px; border-radius: 8px; background: var(--wp-blue); color: white; font-weight: 600; text-decoration: none; }
+.linkbutton:hover { filter: brightness(0.94); }
+
+/* Empty state */
+.empty-state { padding: 40px; text-align: center; }
+.empty-state h2 { margin: 12px 0; }
